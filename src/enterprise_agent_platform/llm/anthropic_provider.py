@@ -14,7 +14,7 @@ recorded by ``LLMClient`` for a single logical call.
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from anthropic import (
     APIConnectionError,
@@ -192,10 +192,19 @@ def _message_param(message: Message) -> MessageParam:
     all results for one assistant turn travel in a single user message, which is
     what keeps the model issuing parallel tool calls.
     """
-    role: Literal["user", "assistant"] = "user" if message.role is Role.USER else "assistant"
+    content: str | list[ContentBlockParam]
     if not message.tool_calls and not message.tool_results:
-        return {"role": role, "content": message.content}
+        content = message.content
+    else:
+        content = _content_blocks(message)
+    # One literal role per branch: SDK 2.x types MessageParam as a union of
+    # per-role TypedDicts, which a dict with a role union matches none of.
+    if message.role is Role.USER:
+        return {"role": "user", "content": content}
+    return {"role": "assistant", "content": content}
 
+
+def _content_blocks(message: Message) -> list[ContentBlockParam]:
     blocks: list[ContentBlockParam] = []
     for result in message.tool_results:
         tool_result: ToolResultBlockParam = {
@@ -211,7 +220,7 @@ def _message_param(message: Message) -> MessageParam:
         {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments}
         for call in message.tool_calls
     )
-    return {"role": role, "content": blocks}
+    return blocks
 
 
 def _tool_params(request: CompletionRequest) -> list[ToolParam] | Omit:
