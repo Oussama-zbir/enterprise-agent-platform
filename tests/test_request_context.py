@@ -12,10 +12,15 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from enterprise_agent_platform.main import create_app
-from enterprise_agent_platform.request_context import REQUEST_ID_HEADER, get_request_id
+from enterprise_agent_platform.request_context import (
+    REQUEST_ID_HEADER,
+    RequestContextMiddleware,
+    get_request_id,
+)
 from tests.credentials import ANALYST, AUTHENTICATOR, authorized
 
 
@@ -139,3 +144,44 @@ def test_unhandled_exception_returns_500_correlated_with_logged_traceback(
     assert failed["request_id"] == "req-500"
     assert "tool backend exploded" in failed["exc_info"]
     assert records["request.completed"]["status_code"] == 500
+
+
+def _completed_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [r.levelno for r in caplog.records if r.getMessage() == "request.completed"]
+
+
+@pytest.fixture
+def request_log(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.DEBUG, logger="enterprise_agent_platform.request_context")
+    return caplog
+
+
+def test_healthy_probe_is_logged_at_debug(
+    app: FastAPI, request_log: pytest.LogCaptureFixture
+) -> None:
+    # The container healthcheck calls this every 30s; at INFO it would be most
+    # of the request log.
+    assert TestClient(app).get("/health").status_code == 200
+
+    assert _completed_levels(request_log) == [logging.DEBUG]
+
+
+def test_failing_probe_stays_at_info(request_log: pytest.LogCaptureFixture) -> None:
+    async def unhealthy() -> JSONResponse:
+        return JSONResponse({"status": "degraded"}, status_code=503)
+
+    probe_app = FastAPI()
+    probe_app.add_api_route("/health", unhealthy)
+    probe_app.add_middleware(RequestContextMiddleware)
+
+    assert TestClient(probe_app).get("/health").status_code == 503
+
+    assert _completed_levels(request_log) == [logging.INFO]
+
+
+def test_other_requests_stay_at_info(app: FastAPI, request_log: pytest.LogCaptureFixture) -> None:
+    client = TestClient(app, raise_server_exceptions=False)
+    client.get("/_probe")
+    client.get("/_boom")
+
+    assert _completed_levels(request_log) == [logging.INFO, logging.INFO]

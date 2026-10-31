@@ -31,6 +31,11 @@ REQUEST_ID_HEADER = "X-Request-ID"
 # replaced rather than trusted, which also blocks log injection via the header.
 _VALID_REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
+# Liveness probes hit these every few seconds. A healthy probe is logged at DEBUG
+# so it does not drown the request log; a failing one stays at INFO, because that
+# is the line someone reads when the container is marked unhealthy.
+_PROBE_PATHS = frozenset({"/health"})
+
 _request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 logger = logging.getLogger(__name__)
@@ -78,6 +83,9 @@ class RequestContextMiddleware:
     500 that still carries ``X-Request-ID``, so a client-reported ID leads
     straight to the traceback. If the response has already started, the
     exception is re-raised because nothing more can safely be sent.
+
+    Successful liveness probes are logged at DEBUG rather than INFO; see
+    ``_PROBE_PATHS``.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -109,7 +117,13 @@ class RequestContextMiddleware:
             response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
             await response(scope, receive, send_with_request_id)
         finally:
-            logger.info(
+            quiet = (
+                scope["path"] in _PROBE_PATHS
+                and status_code is not None
+                and 200 <= status_code < 300
+            )
+            logger.log(
+                logging.DEBUG if quiet else logging.INFO,
                 "request.completed",
                 extra={
                     "method": scope["method"],
