@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Dependencies are floors, not pins, so main can go red with no commit here:
+  # anthropic 2.x broke the type check and was only caught by an unrelated push.
+  # A weekly run on the latest releases finds such breaks within days.
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
