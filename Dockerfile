@@ -9,12 +9,13 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install dependencies first for better layer caching. The postgres extra is
-# included so the image can run the durable task store (see docker-compose.yml);
-# the driver is still an optional extra for anyone installing the package.
+# Install dependencies first for better layer caching. The postgres and otel
+# extras are included so the image can run the durable task store and export
+# traces (see docker-compose.yml); both stay optional for anyone installing the
+# package, and tracing stays off unless EAP_OTEL_ENABLED is set.
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install ".[postgres]"
+RUN pip install ".[postgres,otel]"
 
 # Run as a non-root user.
 RUN useradd --create-home --uid 10001 appuser

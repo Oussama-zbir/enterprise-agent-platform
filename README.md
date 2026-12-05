@@ -37,7 +37,8 @@ python -m enterprise_agent_platform.demo      # the whole flow, offline, no API 
 | **Optimistic concurrency** | Immutable versioned tasks with an append-only transition history. In PostgreSQL the check and the write are one statement (`UPDATE … WHERE id = $1 AND version = $7 RETURNING version`), so they happen under the same row lock — the race is decided by the database, not by the application. |
 | **PostgreSQL durability** | An asyncpg adapter behind the repository port: domain invariants restated as table `CHECK` constraints, JSONB for data only ever read with its aggregate, pool lifecycle tied to the app lifespan, and schema management kept out of startup. |
 | **Provider abstraction** | A provider-neutral LLM port with a real Anthropic / Bedrock adapter behind it: the vendor SDK reaches two modules — the adapter that translates its types and the factory that builds its client — and nothing above the port sees an SDK type. Failure taxonomy with a `retryable` flag, hard timeouts, schema-validated structured output, and token/latency logs that never carry prompt content. |
-| **Testing and CI** | 291 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
+| **Tracing** | OpenTelemetry spans in the GenAI semantic conventions: each run is an `invoke_agent` span whose children are its `chat` and `execute_tool` spans, nested under the HTTP request. A pause is a span event; a resumed run continues the task's `gen_ai.conversation.id` and reports only its own tokens; failed runs carry a groupable `error.type`. No prompt, answer, tool argument or result enters a span, and every log line carries the `trace_id` of the span it was written in. |
+| **Testing and CI** | 311 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
 
 ## Architecture
 
@@ -149,6 +150,12 @@ curl -s "$API/tasks/$id" -H "Authorization: Bearer $ANALYST" | jq .status
 # "completed"            <- task and audit history outlived the process that ran it
 ```
 
+Both halves of that run are in Jaeger at <http://localhost:16686> (service
+`enterprise-agent-platform`): the `POST /run` trace ends at the approval
+gate with an `eap.approval.requested` event, and the `POST /approve` trace
+holds the resumed `invoke_agent` span, the held `pay_invoice` call and the
+closing model call.
+
 Three deliberate choices in that compose file. The schema is a one-shot job
 rather than application startup, so the service never holds DDL privileges and a
 migration tool can replace the job without the API changing. The API waits on the
@@ -189,12 +196,13 @@ Full reference, curl walkthrough and every configuration variable:
 ```bash
 ruff check . && ruff format --check .   # lint and formatting
 mypy                                   # strict, over source and tests
-pytest                                 # 291 tests, all offline
+pytest                                 # 311 tests, all offline
 ```
 
 CI runs those on Python 3.12 and 3.13, then the storage contract suite against a
 `postgres:17` service container, then a job that starts the compose stack and
-drives create → run → refused approval → approval → restart → still `completed`.
+drives create → run → refused approval → approval → restart → still `completed`,
+then asks Jaeger for the traces of both halves of the run.
 
 The PostgreSQL parameters of the contract suite skip locally unless a database is
 named:
@@ -233,10 +241,12 @@ Stated plainly, because a system's known edges are part of its design.
   no scored task suite, no LLM-judge, no regression baseline. Deliberately
   deferred rather than half-built — evaluation deserves its own repository rather
   than a ninth milestone in this one.
-- **Observability is structured logs, not traces.** JSON to stdout with
-  correlation IDs carried into work that outlives the request, plus per-run steps,
-  tool calls, token totals and latency. There is no OpenTelemetry, no distributed
-  tracing, and no cost accounting beyond those raw token counts.
+- **Traces, but no metrics or cost accounting.** Runs, model calls and tool
+  calls are OpenTelemetry spans and logs carry their trace IDs, but there are no
+  OTel metrics (latency histograms, token counters) and no price table turning
+  tokens into money. Trace context is not propagated into MCP server processes,
+  and the GenAI conventions are still marked as in development, so attribute
+  names may move.
 - **No tools ship for real use.** A deployment registers its own or points
   `EAP_MCP_SERVERS` at a server. `EAP_DEMO_TOOLS=true` turns on the synthetic
   accounts-payable set, whose data is fictional and whose payments move nothing.

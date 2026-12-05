@@ -15,6 +15,9 @@ re-enters the prompt, where it is also a prompt-injection surface. Only
 ``ToolExecutionError``, which a handler raises deliberately to describe a
 failure in its own domain, travels back verbatim. Results are truncated so one
 chatty tool cannot consume the context window.
+
+Every call is an ``execute_tool`` span with the tool's name, risk and outcome.
+Arguments and results stay out of it, as they stay out of the logs.
 """
 
 from __future__ import annotations
@@ -25,9 +28,12 @@ import time
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from pydantic import ValidationError
 
 from enterprise_agent_platform.llm.models import ToolCall, ToolResult, ToolSpec
+from enterprise_agent_platform.telemetry import tracer
 from enterprise_agent_platform.tools.models import Tool, ToolExecutionError
 
 logger = logging.getLogger(__name__)
@@ -82,6 +88,21 @@ class ToolRegistry:
 
     async def execute(self, call: ToolCall) -> ToolResult:
         """Run one tool call and describe the outcome to the model."""
+        with tracer.start_as_current_span(
+            f"execute_tool {call.name}",
+            attributes={
+                "gen_ai.operation.name": "execute_tool",
+                "gen_ai.tool.name": call.name,
+                "gen_ai.tool.call.id": call.id,
+            },
+            # A handler's exception text is exactly what this module keeps away
+            # from the model; it is kept out of the trace for the same reason.
+            record_exception=False,
+            set_status_on_exception=False,
+        ):
+            return await self._execute(call)
+
+    async def _execute(self, call: ToolCall) -> ToolResult:
         tool = self._tools.get(call.name)
         if tool is None:
             return self._failure(
@@ -135,7 +156,8 @@ class ToolRegistry:
                 message=f"Tool '{tool.name}' timed out after {self._timeout_seconds}s.",
                 duration_ms=_elapsed_ms(started),
             )
-        except Exception:
+        except Exception as exc:
+            _record_outcome(tool, "error", error_type=type(exc).__name__)
             logger.exception(
                 "tool.call.failed",
                 extra={
@@ -152,6 +174,7 @@ class ToolRegistry:
             )
 
         content = self._truncate(output)
+        _record_outcome(tool, "ok")
         logger.info(
             "tool.call.completed",
             extra={
@@ -182,6 +205,7 @@ class ToolRegistry:
         message: str,
         duration_ms: float | None = None,
     ) -> ToolResult:
+        _record_outcome(tool, outcome, error_type=outcome)
         logger.warning(
             "tool.call.rejected",
             extra={
@@ -198,6 +222,22 @@ class ToolRegistry:
             return content
         keep = self._max_result_chars - len(_TRUNCATION_NOTE)
         return content[:keep] + _TRUNCATION_NOTE
+
+
+def _record_outcome(tool: Tool[Any] | None, outcome: str, *, error_type: str | None = None) -> None:
+    """Describe the result on the current ``execute_tool`` span.
+
+    A failed call is an error span even though the run carries on: the model
+    recovering from it is the run's business, while how often a tool fails —
+    and how — is the tool's, and that is what a trace backend aggregates.
+    """
+    span = trace.get_current_span()
+    span.set_attribute("eap.tool.outcome", outcome)
+    if tool is not None:
+        span.set_attribute("eap.tool.risk", tool.risk.value)
+    if error_type is not None:
+        span.set_attribute("error.type", error_type)
+        span.set_status(Status(StatusCode.ERROR, error_type))
 
 
 def _elapsed_ms(started: float) -> float:

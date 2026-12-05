@@ -60,7 +60,7 @@ with more than one adapter each.
                 |                                                  |
                 |  cross-cutting: config · JSON logging ·          |
                 |  X-Request-ID + principal correlation ·          |
-                |  tracing (later)                                 |
+                |  OpenTelemetry spans (GenAI conventions)         |
                 +--------------------------------------------------+
 ```
 
@@ -70,6 +70,7 @@ Modules:
 | -------------------------------------- | ----------------------------------------------- |
 | `enterprise_agent_platform.config`     | Environment-based settings (Pydantic Settings)  |
 | `enterprise_agent_platform.logging`    | Structured JSON logging to stdout               |
+| `enterprise_agent_platform.telemetry`  | Tracer, opt-in OTLP export, provider naming     |
 | `...request_context`                   | `X-Request-ID` middleware, request access logs  |
 | `enterprise_agent_platform.main`       | App factory, lifespan, `/health`, router wiring |
 | `...auth.models`                       | `Principal`, `APIClient`, scopes, approval policy |
@@ -125,9 +126,25 @@ and the approval workflow cannot disagree about what is legal.
   configuration.
 - **Environment-based config with an `EAP_` prefix** via Pydantic Settings —
   twelve-factor style, validated at load time, no config scattered in code.
-- **Structured JSON logging, dependency-free** — parseable in containers and
-  cloud log aggregators today; a full OpenTelemetry tracing stack is deferred
-  to the observability milestone rather than added prematurely.
+- **Structured JSON logging** — parseable in containers and cloud log
+  aggregators. A record written inside a span carries its `trace_id` and
+  `span_id`, so logs and traces lead to each other.
+- **Tracing against the OpenTelemetry API, export opt-in.** Code depends only on
+  `opentelemetry-api` (already required by the Anthropic SDK), which is a no-op
+  until a provider is installed; the SDK and OTLP exporter are the `otel` extra,
+  enabled with `EAP_OTEL_ENABLED`. Span shapes follow the GenAI semantic
+  conventions (`invoke_agent` → `chat` / `execute_tool`) so a GenAI-aware
+  backend can chart them without custom mapping; what the conventions do not
+  cover — task id, approval pauses, tool risk, run outcome — is under `eap.*`.
+  Three choices worth defending. A run's token attributes are *its own* spend,
+  not the task's running total, so summing over a task's spans never double
+  counts a resumed run. Failed runs are error spans with a low-cardinality
+  `error.type` (`model_error`, `step_budget_exhausted`, `max_tokens`,
+  `refusal`), and a pause is an event, not an error, so an error rate means
+  something. And spans carry no prompt, answer, tool argument, tool result or
+  exception message, nor requester or approver identity: a trace backend is
+  usually readable by more people than the database, and the task history is
+  the audit trail.
 - **Request correlation IDs via a `ContextVar`.** A pure ASGI middleware assigns
   each request an ID, returns it as `X-Request-ID`, and a logging filter stamps
   it on every record emitted while the request runs — including logs from deep

@@ -1,8 +1,9 @@
 """Structured JSON logging.
 
 Emits one JSON object per log record to stdout so logs are machine-parseable in
-container and cloud environments. Kept dependency-free on purpose; a richer
-tracing/observability stack (e.g. OpenTelemetry) is a later milestone.
+container and cloud environments. A record emitted inside a span carries its
+``trace_id`` and ``span_id``, so a log line found in an incident leads to the
+trace of the run that wrote it, and back.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import logging
 import sys
 from datetime import UTC, datetime
 from typing import Any
+
+from opentelemetry import trace
 
 from enterprise_agent_platform.auth.context import get_principal
 from enterprise_agent_platform.request_context import get_request_id
@@ -36,6 +39,12 @@ class RequestContextFilter(logging.Filter):
         principal = get_principal()
         if principal is not None:
             record.principal = principal.subject
+        span_context = trace.get_current_span().get_span_context()
+        # Invalid when nothing is tracing (no provider, or outside any span),
+        # in which case there is no trace to point to.
+        if span_context.is_valid:
+            record.trace_id = format(span_context.trace_id, "032x")
+            record.span_id = format(span_context.span_id, "016x")
         return True
 
 

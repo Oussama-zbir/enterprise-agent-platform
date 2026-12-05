@@ -2,9 +2,11 @@
 #
 #   docker compose up
 #
-# API + PostgreSQL + the synthetic demo deployment, so the approval flow can be
-# driven against a real database rather than the in-memory store. Tasks and the
-# checkpoints a paused run resumes from survive `docker compose restart api`.
+# API + PostgreSQL + Jaeger + the synthetic demo deployment, so the approval
+# flow can be driven against a real database rather than the in-memory store.
+# Tasks and the checkpoints a paused run resumes from survive
+# `docker compose restart api`, and every run's trace is browsable at
+# http://localhost:16686 (service `enterprise-agent-platform`).
 #
 # This is a demo deployment, not a production template. The credentials below
 # are published in this repository, the model backend is the scripted stand-in,
@@ -51,11 +53,21 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # Trace backend for the demo: receives OTLP over HTTP and serves a UI. In-memory
+  # storage, so traces go with the container; a real deployment points the
+  # OTEL_EXPORTER_OTLP_* variables at its own collector instead.
+  jaeger:
+    image: jaegertracing/jaeger:2.13.0
+    ports:
+      - "16686:16686"
+
   api:
     build: .
     depends_on:
       db:
         condition: service_healthy
+      jaeger:
+        condition: service_started
       schema:
         # An API that starts before the table exists fails its first request
         # instead of its boot, which is the more expensive way to find out.
@@ -86,6 +98,13 @@ services:
           "token":"demo-manager-token-please-change-me",
           "scopes":["tasks:read","tasks:approve"]}]
       EAP_APPROVAL_REQUIRES_SECOND_PERSON: "true"
+
+      # Traces of every run, model call and tool call, without prompt or tool
+      # content. The short batch delay is for the demo: a trace shows up in the
+      # UI about a second after the request instead of five.
+      EAP_OTEL_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
     ports:
       - "8000:8000"
 

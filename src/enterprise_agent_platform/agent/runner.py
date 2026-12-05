@@ -32,15 +32,27 @@ budget — and ``reject`` denies it. Both are here rather than in the HTTP layer
 because they read the same approval policy the pause did, so a human is never
 asked about a call the orchestrator would have run unattended, and never
 silently spared one it would have stopped.
+
+Each run, resume and rejection is a span. A run is an ``invoke_agent`` span
+whose children are the run's ``chat`` and ``execute_tool`` spans; a pause adds
+an ``eap.approval.requested`` event, and the span ends with the run's outcome,
+step count and the tokens *this* span spent, so a resumed run is not counted
+twice. A failed run is an error span with a low-cardinality ``error.type``
+(``model_error``, ``step_budget_exhausted``, ...) a backend can group by.
 """
 
 from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
+
+from opentelemetry import trace
+from opentelemetry.trace import Span, Status, StatusCode
 
 from enterprise_agent_platform.llm.client import LLMClient
 from enterprise_agent_platform.llm.errors import LLMError
@@ -62,6 +74,7 @@ from enterprise_agent_platform.tasks.models import (
 )
 from enterprise_agent_platform.tasks.repository import ConcurrentUpdateError, TaskRepository
 from enterprise_agent_platform.tasks.service import transition_task
+from enterprise_agent_platform.telemetry import AGENT_NAME, provider_attribute, tracer
 from enterprise_agent_platform.tools.models import RiskLevel, requires_approval
 from enterprise_agent_platform.tools.registry import ToolRegistry
 
@@ -122,6 +135,9 @@ class _RunState:
     tool_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    # Tokens carried in from a paused run, so a span can report only its own.
+    carried_input_tokens: int = 0
+    carried_output_tokens: int = 0
 
     @classmethod
     def resuming(cls, checkpoint: RunCheckpoint) -> _RunState:
@@ -136,6 +152,8 @@ class _RunState:
             tool_calls=checkpoint.tool_calls,
             input_tokens=checkpoint.usage.input_tokens,
             output_tokens=checkpoint.usage.output_tokens,
+            carried_input_tokens=checkpoint.usage.input_tokens,
+            carried_output_tokens=checkpoint.usage.output_tokens,
         )
 
     def record(self, usage: TokenUsage) -> None:
@@ -210,7 +228,10 @@ class AgentRunner:
                 cancelled, or finished).
             ConcurrentUpdateError: if another runner started it first.
         """
-        with bind_request_id(request_id):
+        with (
+            bind_request_id(request_id),
+            self._span(f"invoke_agent {AGENT_NAME}", task_id, trigger="start"),
+        ):
             task = await transition_task(
                 self._repository, task_id, TaskStatus.RUNNING, reason="agent run started"
             )
@@ -245,11 +266,20 @@ class AgentRunner:
             ConcurrentUpdateError: if another approver or a cancellation got
                 there between reading the checkpoint and resuming.
         """
-        with bind_request_id(request_id):
+        with (
+            bind_request_id(request_id),
+            self._span(f"invoke_agent {AGENT_NAME}", task_id, trigger="approval") as span,
+        ):
             paused = await self._require_paused(task_id)
             checkpoint = paused.checkpoint
             if checkpoint is None:
                 raise NotResumableError(task_id)
+            span.set_attributes(
+                {
+                    "eap.approval.decision": "approved",
+                    "eap.approval.tools": [call.name for call in checkpoint.pending_calls],
+                }
+            )
 
             reason = f"approved by {approved_by}"
             task = await transition_task(
@@ -290,8 +320,18 @@ class AgentRunner:
             InvalidTransitionError: if the task is not awaiting approval.
             ConcurrentUpdateError: if the task changed while being rejected.
         """
-        with bind_request_id(request_id):
+        with (
+            bind_request_id(request_id),
+            self._span("reject_approval", task_id, trigger="rejection") as span,
+        ):
             paused = await self._require_paused(task_id)
+            span.set_attributes(
+                {
+                    "eap.approval.decision": "rejected",
+                    "eap.approval.tools": [call.name for call in self._pending_calls(paused)],
+                    "eap.run.outcome": TaskStatus.CANCELLED.value,
+                }
+            )
             detail = f"rejected by {rejected_by}"
             task = await transition_task(
                 self._repository,
@@ -328,6 +368,30 @@ class AgentRunner:
             )
             for call in self._pending_calls(task)
         )
+
+    @contextmanager
+    def _span(self, name: str, task_id: UUID, *, trigger: str) -> Iterator[Span]:
+        """A span for one runner entry point, current for everything it calls.
+
+        Approver and requester identities are deliberately absent: who decided
+        is recorded in the task's history, which is the audit trail, and a trace
+        backend is not an access-controlled place to keep it.
+        """
+        attributes: dict[str, str] = {
+            # A task is the conversation: run and resume continue one thread.
+            "gen_ai.conversation.id": str(task_id),
+            "eap.task.id": str(task_id),
+            "eap.run.trigger": trigger,
+        }
+        if name.startswith("invoke_agent"):
+            # A rejection calls no model, so it does not claim to be an agent run.
+            attributes |= {
+                "gen_ai.operation.name": "invoke_agent",
+                "gen_ai.agent.name": AGENT_NAME,
+                "gen_ai.provider.name": provider_attribute(self._llm.provider_name),
+            }
+        with tracer.start_as_current_span(name, attributes=attributes) as span:
+            yield span
 
     async def _require_paused(self, task_id: UUID) -> AgentTask:
         """Load a task, insisting it is the kind an approver can act on.
@@ -380,6 +444,7 @@ class AgentRunner:
                     TaskStatus.FAILED,
                     state,
                     reason=f"model call failed ({type(exc).__name__})",
+                    error_type="model_error",
                 )
             state.record(completion.usage)
 
@@ -393,6 +458,10 @@ class AgentRunner:
                 # executed turn would have to be reconstructed on approval, and
                 # the model's remaining calls may depend on the paused one.
                 names = ", ".join(sorted({call.name for call in pending}))
+                trace.get_current_span().add_event(
+                    "eap.approval.requested",
+                    {"eap.approval.tools": sorted({call.name for call in pending})},
+                )
                 return await self._finish(
                     task_id,
                     TaskStatus.AWAITING_APPROVAL,
@@ -416,6 +485,7 @@ class AgentRunner:
             TaskStatus.FAILED,
             state,
             reason=f"step budget of {self._max_steps} model calls exhausted",
+            error_type="step_budget_exhausted",
         )
 
     async def _conclude(
@@ -428,10 +498,15 @@ class AgentRunner:
                 TaskStatus.FAILED,
                 state,
                 reason=f"answer truncated at max_tokens={self._max_tokens}",
+                error_type="max_tokens",
             )
         if completion.stop_reason is StopReason.REFUSAL:
             return await self._finish(
-                task_id, TaskStatus.FAILED, state, reason="model refused the task"
+                task_id,
+                TaskStatus.FAILED,
+                state,
+                reason="model refused the task",
+                error_type="refusal",
             )
         return await self._finish(
             task_id,
@@ -463,6 +538,7 @@ class AgentRunner:
         reason: str,
         output: str = "",
         checkpoint: RunCheckpoint | None = None,
+        error_type: str | None = None,
     ) -> AgentRunResult:
         try:
             task = await transition_task(
@@ -473,6 +549,7 @@ class AgentRunner:
             # flight. Their decision wins; this run's outcome is dropped.
             return await self._discard(task_id, state, event="agent.run.discarded")
 
+        _record_run(status.value, state, error_type=error_type)
         logger.info(
             "agent.run.completed",
             extra={
@@ -498,6 +575,8 @@ class AgentRunner:
     async def _discard(self, task_id: UUID, state: _RunState, *, event: str) -> AgentRunResult:
         """Report a run whose task was taken over by another actor."""
         task = await self._repository.get(task_id)
+        _record_run("discarded", state)
+        trace.get_current_span().set_attribute("eap.task.status", task.status.value)
         logger.warning(
             event,
             extra={
@@ -518,3 +597,25 @@ class AgentRunner:
             tool_calls=state.tool_calls,
             usage=state.usage,
         )
+
+
+def _record_run(outcome: str, state: _RunState, *, error_type: str | None = None) -> None:
+    """Close out the current run span with what the run did.
+
+    Step and tool-call counts are the task's running totals — the budget is
+    per task — while token usage is this span's own, so summing usage over a
+    task's spans gives its cost exactly once.
+    """
+    span = trace.get_current_span()
+    span.set_attributes(
+        {
+            "eap.run.outcome": outcome,
+            "eap.run.steps": state.steps,
+            "eap.run.tool_calls": state.tool_calls,
+            "gen_ai.usage.input_tokens": state.input_tokens - state.carried_input_tokens,
+            "gen_ai.usage.output_tokens": state.output_tokens - state.carried_output_tokens,
+        }
+    )
+    if error_type is not None:
+        span.set_attribute("error.type", error_type)
+        span.set_status(Status(StatusCode.ERROR, error_type))

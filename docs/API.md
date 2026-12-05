@@ -125,6 +125,20 @@ that made it — which call, and who made it:
 #       "principal": "analyst-1"}
 ```
 
+With `EAP_OTEL_ENABLED=true` (and the `otel` extra installed) the service also
+exports OpenTelemetry traces over OTLP/HTTP to the collector named by the
+standard `OTEL_EXPORTER_OTLP_ENDPOINT`. Each run is an `invoke_agent` span with
+its `chat` and `execute_tool` spans as children, and a log line written inside a
+span carries its IDs, so a log record leads to its trace:
+
+```bash
+# log: {"message": "agent.run.completed", "task_id": "<uuid>", "request_id": "req-42",
+#       "trace_id": "8ba298dc41f5ea59c7336ad9d1735d0a", "span_id": "56959a2b63e574ff"}
+```
+
+Spans carry names, counts, token usage, outcomes and error types — never prompt
+or answer text, tool arguments, tool results, or who requested or approved.
+
 Interactive API docs are available at `http://127.0.0.1:8000/docs`.
 
 ## Configuration
@@ -144,6 +158,7 @@ decide how the service behaves:
 | `EAP_AGENT_MAX_STEPS` | `8` | Model calls allowed in one run |
 | `EAP_MCP_SERVERS` | `()` | External MCP servers, and the risk this deployment assigns their tools |
 | `EAP_DEMO_TOOLS` | `false` | Register the synthetic accounts-payable tools |
+| `EAP_OTEL_ENABLED` | `false` | Export traces over OTLP/HTTP; the endpoint comes from `OTEL_EXPORTER_OTLP_ENDPOINT` |
 
 The default model backend is `fake`: offline, and every call raises. Point it at
 a real model with environment variables (never commit a key):

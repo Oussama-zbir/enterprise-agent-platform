@@ -143,6 +143,27 @@ jobs:
           test "$(api GET "/tasks/$id" "$ANALYST")" = 200
           test "$(jq -r .status /tmp/body)" = completed
 
+      - name: Check the approval flow was traced
+        # The batch processor flushes every second in the compose stack, so the
+        # resumed run is in Jaeger shortly after the approval returns.
+        run: |
+          set -euo pipefail
+          query='http://localhost:16686/api/traces?service=enterprise-agent-platform&operation=invoke_agent%20operations-agent&limit=20'
+          for _ in $(seq 1 20); do
+            curl -sS "$query" > /tmp/traces
+            if jq -e '[.data[].spans[].tags[] | select(.key == "eap.run.trigger") | .value]
+                      | index("start") and index("approval")' /tmp/traces > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          # Both halves of the run, each nested under its HTTP request, with
+          # the model and tool calls as their children.
+          jq -e '[.data[].spans[].tags[] | select(.key == "eap.run.trigger") | .value]
+                 | index("start") and index("approval")' /tmp/traces
+          jq -e '[.data[].spans[].operationName]
+                 | any(startswith("execute_tool pay_invoice")) and any(startswith("chat "))' /tmp/traces
+
       - name: Service logs
         if: failure()
         run: docker compose logs

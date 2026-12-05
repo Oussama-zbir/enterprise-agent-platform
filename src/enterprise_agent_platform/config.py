@@ -40,6 +40,15 @@ class Settings(BaseSettings):
         description="Enable verbose framework behaviour; never enable in production.",
     )
 
+    otel_enabled: bool = Field(
+        default=False,
+        description=(
+            "Export OpenTelemetry traces of agent runs, model calls and tool calls over "
+            "OTLP/HTTP. The collector is set with the standard OTEL_EXPORTER_OTLP_* "
+            "variables; needs the 'otel' extra."
+        ),
+    )
+
     llm_provider: LLMProviderName = Field(
         default="fake",
         description=(

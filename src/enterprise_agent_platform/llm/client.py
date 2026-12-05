@@ -6,6 +6,10 @@ call with provider, model, token usage, and latency. Records are emitted in the
 caller's context, so calls made while handling an HTTP request carry its
 ``request_id``. Prompt and response text are never logged — they may contain
 customer data — only their sizes.
+
+Each call is also a ``chat`` span (OpenTelemetry GenAI conventions) carrying the
+same numbers, so a trace shows every model call of a run with its tokens,
+finish reason and latency, nested under the run that made it.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import asyncio
 import logging
 import time
 
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from pydantic import BaseModel, ValidationError
 
 from enterprise_agent_platform.llm.errors import (
@@ -24,6 +29,7 @@ from enterprise_agent_platform.llm.errors import (
 )
 from enterprise_agent_platform.llm.models import Completion, CompletionRequest, StopReason
 from enterprise_agent_platform.llm.provider import LLMProvider
+from enterprise_agent_platform.telemetry import provider_attribute, tracer
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +66,27 @@ class LLMClient:
             "prompt_chars": sum(len(m.content) for m in request.messages),
             "tool_count": len(request.tools),
         }
+        with tracer.start_as_current_span(
+            "chat",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "gen_ai.operation.name": "chat",
+                "gen_ai.provider.name": provider_attribute(self.provider_name),
+                "gen_ai.request.max_tokens": request.max_tokens,
+                "eap.llm.operation": operation,
+                "eap.llm.message_count": len(request.messages),
+                "eap.llm.tool_count": len(request.tools),
+            },
+            # Failures are recorded below as `error.type`; the default would
+            # also attach the exception message, which can quote the request.
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            return await self._complete(request, span, log_fields)
+
+    async def _complete(
+        self, request: CompletionRequest, span: Span, log_fields: dict[str, object]
+    ) -> Completion:
         started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout_seconds):
@@ -68,12 +95,24 @@ class LLMClient:
             error: Exception = LLMTimeoutError(
                 f"{self.provider_name} did not respond within {self._timeout_seconds}s"
             )
-            self._log_failure(error, started, log_fields)
+            self._log_failure(error, started, log_fields, span)
             raise error from None
         except Exception as exc:
-            self._log_failure(exc, started, log_fields)
+            self._log_failure(exc, started, log_fields, span)
             raise
 
+        # The request model is the provider's configuration, not the request's,
+        # so the span is named after the model that actually answered.
+        span.update_name(f"chat {completion.model}")
+        span.set_attributes(
+            {
+                "gen_ai.response.model": completion.model,
+                "gen_ai.response.finish_reasons": [completion.stop_reason.value],
+                "gen_ai.usage.input_tokens": completion.usage.input_tokens,
+                "gen_ai.usage.output_tokens": completion.usage.output_tokens,
+                "eap.llm.tool_calls": [call.name for call in completion.tool_calls],
+            }
+        )
         logger.info(
             "llm.call.completed",
             extra={
@@ -135,13 +174,19 @@ class LLMClient:
                 raw_text=completion.text,
             ) from exc
 
-    def _log_failure(self, error: Exception, started: float, fields: dict[str, object]) -> None:
+    def _log_failure(
+        self, error: Exception, started: float, fields: dict[str, object], span: Span
+    ) -> None:
+        error_type = type(error).__name__
+        retryable = isinstance(error, LLMError) and error.retryable
+        span.set_attributes({"error.type": error_type, "eap.llm.retryable": retryable})
+        span.set_status(Status(StatusCode.ERROR, error_type))
         logger.warning(
             "llm.call.failed",
             extra={
                 **fields,
-                "error_type": type(error).__name__,
-                "retryable": isinstance(error, LLMError) and error.retryable,
+                "error_type": error_type,
+                "retryable": retryable,
                 "duration_ms": _elapsed_ms(started),
             },
         )
