@@ -63,7 +63,29 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(
         default=30.0,
         gt=0,
-        description="Deadline for a single model call, enforced by LLMClient.",
+        description="Deadline for a single model call attempt, enforced by LLMClient.",
+    )
+    llm_max_attempts: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        description=(
+            "Attempts per model call, including the first. Only failures the taxonomy marks "
+            "retryable (timeout, rate limit, unavailable) are retried; 1 disables retries."
+        ),
+    )
+    llm_retry_base_delay_seconds: float = Field(
+        default=0.5,
+        ge=0,
+        description="Backoff ceiling after the first failed attempt; doubles per attempt.",
+    )
+    llm_retry_max_delay_seconds: float = Field(
+        default=8.0,
+        ge=0,
+        description=(
+            "Longest wait between attempts. A rate limit whose retry-after exceeds it fails "
+            "immediately instead of holding the request open."
+        ),
     )
     anthropic_api_key: SecretStr | None = Field(
         default=None,
@@ -139,6 +161,14 @@ class Settings(BaseSettings):
         gt=0,
         description="Deadline for a single statement, so a blocked write fails instead of hanging.",
     )
+
+    @model_validator(mode="after")
+    def _order_retry_delays(self) -> Settings:
+        if self.llm_retry_max_delay_seconds < self.llm_retry_base_delay_seconds:
+            raise ValueError(
+                "EAP_LLM_RETRY_MAX_DELAY_SECONDS must be at least EAP_LLM_RETRY_BASE_DELAY_SECONDS"
+            )
+        return self
 
     @model_validator(mode="after")
     def _require_a_real_provider_in_production(self) -> Settings:

@@ -36,9 +36,9 @@ python -m enterprise_agent_platform.demo      # the whole flow, offline, no API 
 | **MCP integration** | Tools published by external MCP servers are adapted into the platform's own typed tool layer, so the run loop, risk gate, approval workflow, timeouts and result truncation apply to them unchanged. The transport is a port; stdio is one adapter. |
 | **Optimistic concurrency** | Immutable versioned tasks with an append-only transition history. In PostgreSQL the check and the write are one statement (`UPDATE … WHERE id = $1 AND version = $7 RETURNING version`), so they happen under the same row lock — the race is decided by the database, not by the application. |
 | **PostgreSQL durability** | An asyncpg adapter behind the repository port: domain invariants restated as table `CHECK` constraints, JSONB for data only ever read with its aggregate, pool lifecycle tied to the app lifespan, and schema management kept out of startup. |
-| **Provider abstraction** | A provider-neutral LLM port with a real Anthropic / Bedrock adapter behind it: the vendor SDK reaches two modules — the adapter that translates its types and the factory that builds its client — and nothing above the port sees an SDK type. Failure taxonomy with a `retryable` flag, hard timeouts, schema-validated structured output, and token/latency logs that never carry prompt content. |
+| **Provider abstraction** | A provider-neutral LLM port with a real Anthropic / Bedrock adapter behind it: the vendor SDK reaches two modules — the adapter that translates its types and the factory that builds its client — and nothing above the port sees an SDK type. Failure taxonomy with a `retryable` flag, bounded retries with jittered backoff that honour `retry-after`, hard per-attempt timeouts, schema-validated structured output, and token/latency logs that never carry prompt content. |
 | **Tracing** | OpenTelemetry spans in the GenAI semantic conventions: each run is an `invoke_agent` span whose children are its `chat` and `execute_tool` spans, nested under the HTTP request. A pause is a span event; a resumed run continues the task's `gen_ai.conversation.id` and reports only its own tokens; failed runs carry a groupable `error.type`. No prompt, answer, tool argument or result enters a span, and every log line carries the `trace_id` of the span it was written in. |
-| **Testing and CI** | 311 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
+| **Testing and CI** | 342 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
 
 ## Architecture
 
@@ -196,7 +196,7 @@ Full reference, curl walkthrough and every configuration variable:
 ```bash
 ruff check . && ruff format --check .   # lint and formatting
 mypy                                   # strict, over source and tests
-pytest                                 # 311 tests, all offline
+pytest                                 # 342 tests, all offline
 ```
 
 CI runs those on Python 3.12 and 3.13, then the storage contract suite against a

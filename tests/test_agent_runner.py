@@ -25,6 +25,7 @@ from enterprise_agent_platform.llm.models import (
     ToolCall,
 )
 from enterprise_agent_platform.llm.provider import FakeLLMProvider
+from enterprise_agent_platform.llm.retry import RetryPolicy
 from enterprise_agent_platform.request_context import get_request_id
 from enterprise_agent_platform.tasks.models import AgentTask, InvalidTransitionError, TaskStatus
 from enterprise_agent_platform.tasks.repository import InMemoryTaskRepository
@@ -79,6 +80,10 @@ def answer(
     )
 
 
+async def _no_wait(seconds: float) -> None:
+    """Backoff is the client's business; runner tests should not spend wall time on it."""
+
+
 class Harness(NamedTuple):
     runner: AgentRunner
     repository: InMemoryTaskRepository
@@ -94,13 +99,14 @@ async def harness(
     auto_approve_up_to: RiskLevel = RiskLevel.READ,
     provider: FakeLLMProvider | None = None,
     repository: InMemoryTaskRepository | None = None,
+    retry: RetryPolicy | None = None,
 ) -> Harness:
     repository = repository or InMemoryTaskRepository()
     task = AgentTask.create(goal="Reconcile supplier payments", requested_by="analyst-1")
     await repository.add(task)
     provider = provider or FakeLLMProvider(script)
     runner = AgentRunner(
-        LLMClient(provider, timeout_seconds=5),
+        LLMClient(provider, timeout_seconds=5, retry=retry, sleep=_no_wait),
         ToolRegistry(tools or []),
         repository,
         max_steps=max_steps,
@@ -209,6 +215,36 @@ async def test_a_provider_failure_fails_the_task_with_its_error_type() -> None:
     assert "LLMUnavailableError" in result.detail
     # The provider's message may echo the prompt, so it stays out of the record.
     assert "503" not in result.detail
+
+
+async def test_a_transient_model_failure_is_retried_within_the_same_step() -> None:
+    h = await harness(
+        [LLMUnavailableError("503"), tool_use(), LLMUnavailableError("503"), answer()],
+        tools=[lookup_tool()],
+        retry=RetryPolicy(max_attempts=2),
+    )
+
+    result = await h.runner.run(h.task.id)
+
+    assert result.status is TaskStatus.COMPLETED
+    # Retries are attempts of one step, not extra steps against the budget.
+    assert result.steps == 2
+    assert len(h.provider.requests) == 4
+    # The retried request is the same conversation, not one with the failure in it.
+    assert h.provider.requests[2] == h.provider.requests[3]
+
+
+async def test_a_run_fails_once_the_model_call_runs_out_of_attempts() -> None:
+    h = await harness(
+        [LLMUnavailableError("503"), LLMUnavailableError("503")],
+        retry=RetryPolicy(max_attempts=2),
+    )
+
+    result = await h.runner.run(h.task.id)
+
+    assert result.status is TaskStatus.FAILED
+    assert "LLMUnavailableError" in result.detail
+    assert len(h.provider.requests) == 2
 
 
 @pytest.mark.parametrize(

@@ -1,23 +1,30 @@
 """LLM client: the single entry point agent code uses to call a model.
 
 Wraps any ``LLMProvider`` with the concerns every call needs regardless of
-vendor: a hard timeout, structured-output validation, and one log record per
-call with provider, model, token usage, and latency. Records are emitted in the
+vendor: a hard timeout per attempt, bounded retries of transient failures (see
+``retry``), structured-output validation, and one log record per attempt with
+provider, model, token usage, and latency. Records are emitted in the
 caller's context, so calls made while handling an HTTP request carry its
 ``request_id``. Prompt and response text are never logged — they may contain
 customer data — only their sizes.
 
-Each call is also a ``chat`` span (OpenTelemetry GenAI conventions) carrying the
-same numbers, so a trace shows every model call of a run with its tokens,
-finish reason and latency, nested under the run that made it.
+Each attempt is also a ``chat`` span (OpenTelemetry GenAI conventions) carrying
+the same numbers, so a trace shows every model call of a run with its tokens,
+finish reason and latency, nested under the run that made it. Retries are
+separate spans numbered by ``eap.llm.attempt`` — as HTTP clients trace each
+resend — so a failed attempt keeps its own error and duration instead of being
+folded into the one that succeeded, and the backoff shows as a gap between them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
+from collections.abc import Awaitable, Callable
 
+from opentelemetry import trace
 from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from pydantic import BaseModel, ValidationError
 
@@ -29,42 +36,77 @@ from enterprise_agent_platform.llm.errors import (
 )
 from enterprise_agent_platform.llm.models import Completion, CompletionRequest, StopReason
 from enterprise_agent_platform.llm.provider import LLMProvider
+from enterprise_agent_platform.llm.retry import RetryPolicy
 from enterprise_agent_platform.telemetry import provider_attribute, tracer
 
 logger = logging.getLogger(__name__)
 
 
 class LLMClient:
-    def __init__(self, provider: LLMProvider, *, timeout_seconds: float) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        *,
+        timeout_seconds: float,
+        retry: RetryPolicy | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        jitter: Callable[[], float] = random.random,
+    ) -> None:
+        """``sleep`` and ``jitter`` exist so tests can run backoff without waiting."""
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         self._provider = provider
         self._timeout_seconds = timeout_seconds
+        self._retry = retry if retry is not None else RetryPolicy()
+        self._sleep = sleep
+        self._jitter = jitter
 
     @property
     def provider_name(self) -> str:
         return self._provider.name
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        return self._retry
 
     async def aclose(self) -> None:
         """Release the provider's resources; the client is unusable afterwards."""
         await self._provider.aclose()
 
     async def complete(self, request: CompletionRequest, *, operation: str) -> Completion:
-        """Call the provider once.
+        """Call the provider, retrying transient failures under the retry policy.
 
         ``operation`` names the calling step (e.g. ``"plan"``) so logs can be
         aggregated per use case rather than per prompt.
 
         Raises:
-            LLMTimeoutError: if the provider does not answer within the timeout.
-            LLMError: any provider failure, unchanged.
+            LLMTimeoutError: if the last attempt did not answer within the timeout.
+            LLMError: the last attempt's provider failure, unchanged.
         """
+        attempt = 1
+        while True:
+            try:
+                return await self._attempt(request, operation, attempt)
+            except LLMError as exc:
+                delay = self._retry.delay_before_retry(exc, attempt, self._jitter())
+                if delay is None:
+                    raise
+                self._record_retry(exc, operation, attempt, delay)
+            # The wait sits outside the attempt's span, so a span's duration is
+            # the provider's latency and the backoff shows as the gap between.
+            await self._sleep(delay)
+            attempt += 1
+
+    async def _attempt(
+        self, request: CompletionRequest, operation: str, attempt: int
+    ) -> Completion:
         log_fields: dict[str, object] = {
             "provider": self.provider_name,
             "operation": operation,
             "message_count": len(request.messages),
             "prompt_chars": sum(len(m.content) for m in request.messages),
             "tool_count": len(request.tools),
+            "attempt": attempt,
         }
         with tracer.start_as_current_span(
             "chat",
@@ -76,6 +118,7 @@ class LLMClient:
                 "eap.llm.operation": operation,
                 "eap.llm.message_count": len(request.messages),
                 "eap.llm.tool_count": len(request.tools),
+                "eap.llm.attempt": attempt,
             },
             # Failures are recorded below as `error.type`; the default would
             # also attach the exception message, which can quote the request.
@@ -188,6 +231,28 @@ class LLMClient:
                 "error_type": error_type,
                 "retryable": retryable,
                 "duration_ms": _elapsed_ms(started),
+            },
+        )
+
+    def _record_retry(self, error: LLMError, operation: str, attempt: int, delay: float) -> None:
+        delay_ms = round(delay * 1000, 2)
+        trace.get_current_span().add_event(
+            "eap.llm.retry",
+            {
+                "eap.llm.attempt": attempt,
+                "error.type": type(error).__name__,
+                "eap.llm.retry_delay_ms": delay_ms,
+            },
+        )
+        logger.info(
+            "llm.call.retrying",
+            extra={
+                "provider": self.provider_name,
+                "operation": operation,
+                "failed_attempt": attempt,
+                "max_attempts": self._retry.max_attempts,
+                "error_type": type(error).__name__,
+                "delay_ms": delay_ms,
             },
         )
 

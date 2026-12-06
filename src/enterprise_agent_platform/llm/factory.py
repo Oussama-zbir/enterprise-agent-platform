@@ -14,10 +14,19 @@ from enterprise_agent_platform.demo.provider import DemoLLMProvider
 from enterprise_agent_platform.llm.anthropic_provider import AnthropicProvider, AsyncAnthropicClient
 from enterprise_agent_platform.llm.client import LLMClient
 from enterprise_agent_platform.llm.provider import FakeLLMProvider, LLMProvider
+from enterprise_agent_platform.llm.retry import RetryPolicy
 
 
 def build_llm_client(settings: Settings) -> LLMClient:
-    return LLMClient(_build_provider(settings), timeout_seconds=settings.llm_timeout_seconds)
+    return LLMClient(
+        _build_provider(settings),
+        timeout_seconds=settings.llm_timeout_seconds,
+        retry=RetryPolicy(
+            max_attempts=settings.llm_max_attempts,
+            base_delay_seconds=settings.llm_retry_base_delay_seconds,
+            max_delay_seconds=settings.llm_retry_max_delay_seconds,
+        ),
+    )
 
 
 def build_anthropic_client(settings: Settings) -> AsyncAnthropicClient:

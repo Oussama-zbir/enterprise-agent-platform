@@ -26,6 +26,7 @@ from enterprise_agent_platform.llm.client import LLMClient
 from enterprise_agent_platform.llm.errors import LLMUnavailableError
 from enterprise_agent_platform.llm.models import CompletionRequest, Message, Role, ToolCall
 from enterprise_agent_platform.llm.provider import FakeLLMProvider
+from enterprise_agent_platform.llm.retry import RetryPolicy
 from enterprise_agent_platform.logging import JsonFormatter, RequestContextFilter
 from enterprise_agent_platform.telemetry import (
     TracingUnavailableError,
@@ -143,6 +144,29 @@ async def test_a_model_failure_marks_both_the_call_and_the_run(
     assert attributes(chat)["eap.llm.retryable"] is True
     assert not chat.events  # the exception message is not attached to the span
     assert attributes(only(spans, "invoke_agent"))["error.type"] == "model_error"
+
+
+async def test_a_retried_model_call_is_one_span_per_attempt_under_the_run(
+    spans: InMemorySpanExporter,
+) -> None:
+    h = await harness([LLMUnavailableError("down"), answer()], retry=RetryPolicy(max_attempts=2))
+
+    await h.runner.run(h.task.id)
+
+    run = only(spans, "invoke_agent")
+    assert run.status.status_code is StatusCode.UNSET
+    failed, answered = sorted(by_name(spans, "chat"), key=lambda s: s.start_time or 0)
+    assert attributes(failed)["eap.llm.attempt"] == 1
+    assert attributes(failed)["error.type"] == "LLMUnavailableError"
+    assert failed.status.status_code is StatusCode.ERROR
+    assert attributes(answered)["eap.llm.attempt"] == 2
+    assert answered.status.status_code is StatusCode.UNSET
+    assert {failed.parent.span_id, answered.parent.span_id} == {run.context.span_id}  # type: ignore[union-attr]
+    # The backoff is an event on the run, between the two attempts.
+    [retry] = [e for e in run.events if e.name == "eap.llm.retry"]
+    event = dict(retry.attributes or {})
+    assert (event["eap.llm.attempt"], event["error.type"]) == (1, "LLMUnavailableError")
+    assert 0 <= event["eap.llm.retry_delay_ms"] <= 500  # type: ignore[operator]
 
 
 # --- approvals ---------------------------------------------------------------

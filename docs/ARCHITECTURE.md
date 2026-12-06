@@ -86,7 +86,8 @@ Modules:
 | `...llm.models`                        | Provider-neutral request/completion types       |
 | `...llm.errors`                        | LLM failure taxonomy with `retryable` flag      |
 | `...llm.provider`                      | `LLMProvider` port + scripted fake provider     |
-| `...llm.client`                        | Timeouts, structured output, LLM call logs      |
+| `...llm.client`                        | Timeouts, retries, structured output, call logs |
+| `...llm.retry`                         | Retry policy: which failures, how long to wait  |
 | `...llm.anthropic_provider`            | Anthropic / Bedrock adapter for the port        |
 | `...llm.factory`                       | Backend selection from settings                 |
 | `...tools.models`                      | Typed tool definitions and risk levels          |
@@ -235,6 +236,24 @@ and the approval workflow cannot disagree about what is legal.
   retry decision away from the caller — the only party that knows the task, its
   deadline, and its budget — and inflates the latency recorded for what the logs
   present as one model call.
+- **Retries live in `LLMClient`, as a pure policy applied around each attempt.**
+  `RetryPolicy` turns (error, attempt number, a jitter sample) into a wait or a
+  refusal; the client owns the clock and the sleep, so every branch is tested
+  without waiting. Only failures the taxonomy marks `retryable` are resent —
+  a 400, a refusal or schema-invalid output would fail identically again. The
+  backoff is exponential with *full* jitter, so runs that hit the same 429 burst
+  do not come back in lockstep. A `retry-after` is obeyed exactly, but one longer
+  than `EAP_LLM_RETRY_MAX_DELAY_SECONDS` fails the call at once: runs are
+  synchronous, and a caller should hear "rate limited" rather than hold a request
+  open for a minute. Each attempt gets the full timeout and its own `chat` span
+  (numbered by `eap.llm.attempt`), with the wait recorded as an `eap.llm.retry`
+  event on the run between them, so a slow step reads as "two 503s and a
+  backoff" instead of one long call. Retries are attempts of one step, not extra
+  steps against `EAP_AGENT_MAX_STEPS`. Model calls are side-effect free, which is
+  what makes resending safe; tool calls are not, and nothing retries them. The
+  worst case for one step is `attempts × timeout + (attempts − 1) × max delay`
+  (106 s at the defaults), and a timed-out attempt may still be billed by the
+  provider even though its tokens never reach the run's usage.
 - **Schema dialects are adapted, not standardised.** The Messages API only
   enforces a JSON Schema when its objects are closed; Pydantic emits open ones.
   The adapter closes them on the way out, so the shared port stays free of one

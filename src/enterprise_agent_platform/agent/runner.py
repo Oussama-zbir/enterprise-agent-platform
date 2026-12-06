@@ -437,8 +437,9 @@ class AgentRunner:
                     operation="agent.step",
                 )
             except LLMError as exc:
-                # The taxonomy already says whether this was retryable; retry
-                # policy itself arrives with the reliability milestone.
+                # LLMClient has already retried transient failures under its
+                # policy, so reaching here means the call is out of attempts or
+                # failed in a way resending cannot fix.
                 return await self._finish(
                     task_id,
                     TaskStatus.FAILED,

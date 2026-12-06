@@ -156,6 +156,7 @@ decide how the service behaves:
 | `EAP_APPROVAL_REQUIRES_SECOND_PERSON` | `true` | Whether the requester may approve their own task |
 | `EAP_AGENT_AUTO_APPROVE_UP_TO` | `read` | Highest tool risk an agent may run unattended |
 | `EAP_AGENT_MAX_STEPS` | `8` | Model calls allowed in one run |
+| `EAP_LLM_MAX_ATTEMPTS` | `3` | Attempts per model call; only timeouts, rate limits and provider outages are retried (`1` disables) |
 | `EAP_MCP_SERVERS` | `()` | External MCP servers, and the risk this deployment assigns their tools |
 | `EAP_DEMO_TOOLS` | `false` | Register the synthetic accounts-payable tools |
 | `EAP_OTEL_ENABLED` | `false` | Export traces over OTLP/HTTP; the endpoint comes from `OTEL_EXPORTER_OTLP_ENDPOINT` |
