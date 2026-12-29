@@ -171,3 +171,32 @@ jobs:
       - name: Stop the stack
         if: always()
         run: docker compose down -v
+
+  # The AWS deployment is checked without an AWS account: `terraform test`
+  # applies it against mocked providers and asserts on IAM policies, secret
+  # handling, network tiers and the plan-time guards (see deploy/aws/README.md).
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/aws
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "~1.17"
+          terraform_wrapper: false
+
+      - name: Format check
+        run: terraform fmt -check -recursive
+
+      - name: Init (providers from the lock file, no backend)
+        run: terraform init -backend=false -input=false -lockfile=readonly
+
+      - name: Validate
+        run: terraform validate
+
+      - name: Test (mocked providers)
+        run: terraform test

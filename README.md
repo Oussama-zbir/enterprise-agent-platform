@@ -38,6 +38,7 @@ python -m enterprise_agent_platform.demo      # the whole flow, offline, no API 
 | **PostgreSQL durability** | An asyncpg adapter behind the repository port: domain invariants restated as table `CHECK` constraints, JSONB for data only ever read with its aggregate, pool lifecycle tied to the app lifespan, and schema management kept out of startup. |
 | **Provider abstraction** | A provider-neutral LLM port with a real Anthropic / Bedrock adapter behind it: the vendor SDK reaches two modules — the adapter that translates its types and the factory that builds its client — and nothing above the port sees an SDK type. Failure taxonomy with a `retryable` flag, bounded retries with jittered backoff that honour `retry-after`, hard per-attempt timeouts, schema-validated structured output, and token/latency logs that never carry prompt content. |
 | **Tracing** | OpenTelemetry spans in the GenAI semantic conventions: each run is an `invoke_agent` span whose children are its `chat` and `execute_tool` spans, nested under the HTTP request. A pause is a span event; a resumed run continues the task's `gen_ai.conversation.id` and reports only its own tokens; failed runs carry a groupable `error.type`. No prompt, answer, tool argument or result enters a span, and every log line carries the `trace_id` of the span it was written in. |
+| **Cloud deployment** | Terraform for AWS: ECS Fargate behind an HTTPS-only ALB, RDS PostgreSQL, Secrets Manager, and a task role that can call **one Bedrock model and nothing else**. The database password is ephemeral and reaches RDS as a write-only attribute, so it never enters Terraform state. A plan-time precondition keeps rolling deployments within the database's connection limit. Tested with `terraform test` against mocked providers; [never applied to a real account](deploy/aws/README.md). |
 | **Testing and CI** | 342 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
 
 ## Architecture
@@ -168,6 +169,16 @@ published here, its model backend is scripted, and its tools move fictional
 money. `EAP_ENVIRONMENT=production` refuses all of it, and additionally refuses
 to boot with no credentials configured.
 
+## Deploying to AWS
+
+[`deploy/aws`](deploy/aws/README.md) is a Terraform configuration for the same
+image: ECS Fargate in private subnets behind an HTTPS-only load balancer, RDS
+PostgreSQL 17 (Multi-AZ, encrypted, TLS enforced), Bedrock as the model backend,
+and both credentials (the connection string and `EAP_API_CLIENTS`) injected from
+Secrets Manager. Its README covers the design decisions, the bootstrap order and
+the limitations. It is tested with an 18-run `terraform test` suite against
+mocked providers and has not been applied to a real account.
+
 ## API
 
 | Method & path | Scope | Result |
@@ -202,7 +213,8 @@ pytest                                 # 342 tests, all offline
 CI runs those on Python 3.12 and 3.13, then the storage contract suite against a
 `postgres:17` service container, then a job that starts the compose stack and
 drives create → run → refused approval → approval → restart → still `completed`,
-then asks Jaeger for the traces of both halves of the run.
+then asks Jaeger for the traces of both halves of the run. A fifth job runs
+`terraform fmt`, `validate` and `test` over [`deploy/aws`](deploy/aws/README.md).
 
 The PostgreSQL parameters of the contract suite skip locally unless a database is
 named:
@@ -218,6 +230,7 @@ EAP_TEST_DATABASE_URL=postgresql://eap:eap@localhost:5432/eap \
 | --- | --- |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | Problem statement, module map, task state machine, and the full design-decision record — including the authentication model and the MCP risk policy. The engineering argument behind every choice made here. |
 | **[docs/API.md](docs/API.md)** | Endpoint reference with curl examples, correlation IDs in logs, and the complete configuration table. |
+| **[deploy/aws/README.md](deploy/aws/README.md)** | The AWS deployment: architecture, IAM and secret-handling decisions, bootstrap steps, Terraform tests, limitations. |
 | **[.env.example](.env.example)** | Every setting, documented in place. |
 
 ## Limitations
@@ -256,6 +269,9 @@ Stated plainly, because a system's known edges are part of its design.
   behind the same transport port, not a change to the client. Tools are discovered
   once at startup, so a server that gains or loses a tool mid-process is not
   noticed until a restart.
+- **The AWS deployment has never been applied.** It is verified by Terraform's
+  own validation and a test suite on mocked providers, not by a running stack;
+  see [its limitations](deploy/aws/README.md#limitations).
 - **No migration tool.** The schema is idempotent DDL behind
   `python -m enterprise_agent_platform.tasks.postgres` — correct for one table,
   and exactly where Alembic would go.

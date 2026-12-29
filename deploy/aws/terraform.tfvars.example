@@ -1,0 +1,8 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+certificate_arn       = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+allowed_ingress_cidrs = ["203.0.113.0/24"]
+image_tag             = "0.1.0"
+llm_model             = "anthropic.claude-opus-5"
+
+# First apply only: no image or API credentials exist yet. See README.md.
+desired_count = 0
