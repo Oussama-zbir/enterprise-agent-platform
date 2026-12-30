@@ -38,6 +38,7 @@ python -m enterprise_agent_platform.demo      # the whole flow, offline, no API 
 | **PostgreSQL durability** | An asyncpg adapter behind the repository port: domain invariants restated as table `CHECK` constraints, JSONB for data only ever read with its aggregate, pool lifecycle tied to the app lifespan, and schema management kept out of startup. |
 | **Provider abstraction** | A provider-neutral LLM port with a real Anthropic / Bedrock adapter behind it: the vendor SDK reaches two modules — the adapter that translates its types and the factory that builds its client — and nothing above the port sees an SDK type. Failure taxonomy with a `retryable` flag, bounded retries with jittered backoff that honour `retry-after`, hard per-attempt timeouts, schema-validated structured output, and token/latency logs that never carry prompt content. |
 | **Tracing** | OpenTelemetry spans in the GenAI semantic conventions: each run is an `invoke_agent` span whose children are its `chat` and `execute_tool` spans, nested under the HTTP request. A pause is a span event; a resumed run continues the task's `gen_ai.conversation.id` and reports only its own tokens; failed runs carry a groupable `error.type`. No prompt, answer, tool argument or result enters a span, and every log line carries the `trace_id` of the span it was written in. |
+| **Metrics** | The GenAI client histograms `gen_ai.client.operation.duration` (seconds, every attempt, with `error.type` when it failed) and `gen_ai.client.token.usage` (input and output tokens), with the conventions' bucket boundaries, by provider, response model and calling step. Attributes come from configuration, never from request content, so the series count is fixed. Exported over OTLP with `EAP_OTEL_METRICS_ENABLED`, separately from traces. |
 | **Cloud deployment** | Terraform for AWS: ECS Fargate behind an HTTPS-only ALB, RDS PostgreSQL, Secrets Manager, and a task role that can call **one Bedrock model and nothing else**. The database password is ephemeral and reaches RDS as a write-only attribute, so it never enters Terraform state. A plan-time precondition keeps rolling deployments within the database's connection limit. Tested with `terraform test` against mocked providers; [never applied to a real account](deploy/aws/README.md). |
 | **Testing and CI** | 342 tests, no API key and no network. One contract suite both storage adapters must pass, run against a real `postgres:17` container in CI. Ruff, `mypy --strict`, and a CI job that starts the compose stack and drives the approval flow through it. |
 
@@ -254,12 +255,13 @@ Stated plainly, because a system's known edges are part of its design.
   no scored task suite, no LLM-judge, no regression baseline. Deliberately
   deferred rather than half-built — evaluation deserves its own repository rather
   than a ninth milestone in this one.
-- **Traces, but no metrics or cost accounting.** Runs, model calls and tool
-  calls are OpenTelemetry spans and logs carry their trace IDs, but there are no
-  OTel metrics (latency histograms, token counters) and no price table turning
-  tokens into money. Trace context is not propagated into MCP server processes,
-  and the GenAI conventions are still marked as in development, so attribute
-  names may move.
+- **Model metrics, but no cost accounting or dashboards.** Model call latency
+  and token usage are exported as the two GenAI client histograms, but there is
+  no price table turning tokens into money, no metrics for runs, tool calls or
+  approvals, and no shipped dashboard or alert rules. The compose stack's Jaeger
+  stores traces only, so metrics need a collector of their own. Trace context is
+  not propagated into MCP server processes, and the GenAI conventions are still
+  marked as in development, so attribute names may move.
 - **No tools ship for real use.** A deployment registers its own or points
   `EAP_MCP_SERVERS` at a server. `EAP_DEMO_TOOLS=true` turns on the synthetic
   accounts-payable set, whose data is fictional and whose payments move nothing.

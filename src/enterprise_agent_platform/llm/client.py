@@ -14,6 +14,13 @@ finish reason and latency, nested under the run that made it. Retries are
 separate spans numbered by ``eap.llm.attempt`` — as HTTP clients trace each
 resend — so a failed attempt keeps its own error and duration instead of being
 folded into the one that succeeded, and the backoff shows as a gap between them.
+
+Every attempt is also recorded in the GenAI client metrics: its duration in
+``gen_ai.client.operation.duration`` (with ``error.type`` when it failed, so a
+latency chart can separate timeouts from answers) and, when it answered, its
+input and output tokens in ``gen_ai.client.token.usage``. Metric attributes are
+bounded by configuration — provider, model, calling step — never by request
+content, so the series count stays fixed however much traffic there is.
 """
 
 from __future__ import annotations
@@ -37,7 +44,12 @@ from enterprise_agent_platform.llm.errors import (
 from enterprise_agent_platform.llm.models import Completion, CompletionRequest, StopReason
 from enterprise_agent_platform.llm.provider import LLMProvider
 from enterprise_agent_platform.llm.retry import RetryPolicy
-from enterprise_agent_platform.telemetry import provider_attribute, tracer
+from enterprise_agent_platform.telemetry import (
+    llm_operation_duration,
+    llm_token_usage,
+    provider_attribute,
+    tracer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +120,11 @@ class LLMClient:
             "tool_count": len(request.tools),
             "attempt": attempt,
         }
+        metric_attributes: dict[str, str] = {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": provider_attribute(self.provider_name),
+            "eap.llm.operation": operation,
+        }
         with tracer.start_as_current_span(
             "chat",
             kind=SpanKind.CLIENT,
@@ -125,10 +142,14 @@ class LLMClient:
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
-            return await self._complete(request, span, log_fields)
+            return await self._complete(request, span, log_fields, metric_attributes)
 
     async def _complete(
-        self, request: CompletionRequest, span: Span, log_fields: dict[str, object]
+        self,
+        request: CompletionRequest,
+        span: Span,
+        log_fields: dict[str, object],
+        metric_attributes: dict[str, str],
     ) -> Completion:
         started = time.perf_counter()
         try:
@@ -138,11 +159,21 @@ class LLMClient:
             error: Exception = LLMTimeoutError(
                 f"{self.provider_name} did not respond within {self._timeout_seconds}s"
             )
-            self._log_failure(error, started, log_fields, span)
+            self._log_failure(error, started, log_fields, span, metric_attributes)
             raise error from None
         except Exception as exc:
-            self._log_failure(exc, started, log_fields, span)
+            self._log_failure(exc, started, log_fields, span, metric_attributes)
             raise
+        duration_seconds = time.perf_counter() - started
+        metric_attributes = {**metric_attributes, "gen_ai.response.model": completion.model}
+        llm_operation_duration.record(duration_seconds, metric_attributes)
+        usage = completion.usage
+        llm_token_usage.record(
+            usage.input_tokens, {**metric_attributes, "gen_ai.token.type": "input"}
+        )
+        llm_token_usage.record(
+            usage.output_tokens, {**metric_attributes, "gen_ai.token.type": "output"}
+        )
 
         # The request model is the provider's configuration, not the request's,
         # so the span is named after the model that actually answered.
@@ -168,7 +199,7 @@ class LLMClient:
                 # Tool names are schema, not user data, so they are safe to log
                 # and show which capabilities the model actually reaches for.
                 "tool_calls": [call.name for call in completion.tool_calls],
-                "duration_ms": _elapsed_ms(started),
+                "duration_ms": round(duration_seconds * 1000, 2),
             },
         )
         return completion
@@ -218,10 +249,18 @@ class LLMClient:
             ) from exc
 
     def _log_failure(
-        self, error: Exception, started: float, fields: dict[str, object], span: Span
+        self,
+        error: Exception,
+        started: float,
+        fields: dict[str, object],
+        span: Span,
+        metric_attributes: dict[str, str],
     ) -> None:
         error_type = type(error).__name__
         retryable = isinstance(error, LLMError) and error.retryable
+        llm_operation_duration.record(
+            time.perf_counter() - started, {**metric_attributes, "error.type": error_type}
+        )
         span.set_attributes({"error.type": error_type, "eap.llm.retryable": retryable})
         span.set_status(Status(StatusCode.ERROR, error_type))
         logger.warning(

@@ -146,6 +146,19 @@ and the approval workflow cannot disagree about what is legal.
   exception message, nor requester or approver identity: a trace backend is
   usually readable by more people than the database, and the task history is
   the audit trail.
+- **Model metrics as GenAI client histograms, a separate switch.** Traces
+  answer "what happened in this run"; latency percentiles and token spend per
+  model need every call counted, not a sample summed. Each model call attempt is
+  recorded in `gen_ai.client.operation.duration` (failed attempts carry
+  `error.type`, so timeouts do not skew the answer distribution) and, if it
+  answered, in `gen_ai.client.token.usage` by `gen_ai.token.type`. Histograms
+  use the conventions' advisory buckets: the SDK default (0 to 10000) is shaped
+  for milliseconds and would put every call in two buckets. Attributes are only
+  provider, response model, calling step and error type — bounded by
+  configuration, so traffic cannot explode the series count, and nothing a user
+  typed reaches a metrics backend. Export is `EAP_OTEL_METRICS_ENABLED`, not
+  `EAP_OTEL_ENABLED`, because a trace-only backend such as Jaeger has no metrics
+  receiver, and pushing to one would fail every collection interval.
 - **Request correlation IDs via a `ContextVar`.** A pure ASGI middleware assigns
   each request an ID, returns it as `X-Request-ID`, and a logging filter stamps
   it on every record emitted while the request runs — including logs from deep

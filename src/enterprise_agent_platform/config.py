@@ -48,6 +48,14 @@ class Settings(BaseSettings):
             "variables; needs the 'otel' extra."
         ),
     )
+    otel_metrics_enabled: bool = Field(
+        default=False,
+        description=(
+            "Export the GenAI client metrics (model call duration, token usage) over "
+            "OTLP/HTTP to the same collector. Separate from EAP_OTEL_ENABLED because "
+            "a trace-only backend has no metrics endpoint; needs the 'otel' extra."
+        ),
+    )
 
     llm_provider: LLMProviderName = Field(
         default="fake",

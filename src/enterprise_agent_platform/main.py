@@ -30,7 +30,7 @@ from enterprise_agent_platform.request_context import RequestContextMiddleware
 from enterprise_agent_platform.tasks.factory import build_task_repository
 from enterprise_agent_platform.tasks.repository import ManagedRepository, TaskRepository
 from enterprise_agent_platform.tasks.router import router as tasks_router
-from enterprise_agent_platform.telemetry import configure_tracing
+from enterprise_agent_platform.telemetry import configure_metrics, configure_tracing
 from enterprise_agent_platform.tools.models import Tool
 from enterprise_agent_platform.tools.registry import ToolRegistry
 
@@ -54,6 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Before anything that could make a span; a missing `otel` extra fails
     # startup rather than silently dropping every trace.
     tracer_provider = configure_tracing(settings)
+    meter_provider = configure_metrics(settings)
     repository = app.state.task_repository
     if isinstance(repository, ManagedRepository):
         # A pooled adapter needs a running event loop, so its pool cannot be
@@ -80,6 +81,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "tool_count": len(app.state.tool_registry.names),
             "api_client_count": len(authenticator.subjects),
             "tracing": tracer_provider is not None,
+            "metrics": meter_provider is not None,
         },
     )
     try:
@@ -94,6 +96,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if tracer_provider is not None:
             # Flushes spans still waiting in the batch processor.
             tracer_provider.shutdown()
+        if meter_provider is not None:
+            # Exports what was recorded since the last periodic collection.
+            meter_provider.shutdown()
 
 
 def _configured_tools(settings: Settings) -> tuple[Tool[Any], ...]:
