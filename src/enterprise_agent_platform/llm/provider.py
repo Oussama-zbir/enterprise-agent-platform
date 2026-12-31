@@ -27,6 +27,11 @@ class LLMProvider(Protocol):
     @property
     def name(self) -> str: ...
 
+    @property
+    def model(self) -> str:
+        """The model this provider is configured to request."""
+        ...
+
     async def complete(self, request: CompletionRequest) -> Completion: ...
 
     async def aclose(self) -> None:
@@ -55,6 +60,10 @@ class FakeLLMProvider:
         self._model = model
         self._delay_seconds = delay_seconds
         self.requests: list[CompletionRequest] = []
+
+    @property
+    def model(self) -> str:
+        return self._model
 
     async def complete(self, request: CompletionRequest) -> Completion:
         self.requests.append(request)

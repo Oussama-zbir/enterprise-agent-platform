@@ -93,6 +93,7 @@ def base(operation: str) -> dict[str, str]:
     return {
         "gen_ai.operation.name": "chat",
         "gen_ai.provider.name": "fake",
+        "gen_ai.request.model": "fake-model",
         "eap.llm.operation": operation,
     }
 
@@ -165,6 +166,31 @@ async def test_every_retry_attempt_is_its_own_observation(
     assert counts == {"LLMRateLimitError": 1, "LLMUnavailableError": 1, None: 1}
     # Tokens come only from the attempt that answered.
     assert {p.count for p in own(points(reader, TOKENS), "retried")} == {1}
+
+
+async def test_primary_and_fallback_calls_are_separate_series(
+    reader: InMemoryMetricReader,
+) -> None:
+    async def no_wait(_: float) -> None:
+        return None
+
+    fallback_client = LLMClient(
+        FakeLLMProvider([LLMUnavailableError("down")], model="big-model"),
+        fallback=FakeLLMProvider(["ok"], model="small-model"),
+        timeout_seconds=5,
+        sleep=no_wait,
+    )
+
+    await fallback_client.complete(request(), operation="fell-back")
+
+    found = own(points(reader, DURATION), "fell-back")
+    # A failed call never learns a response model; the request model still
+    # says whose failure it was, which is what an error-rate panel needs.
+    series = {
+        (attrs.get("gen_ai.request.model"), attrs.get("error.type"))
+        for attrs in (dict(p.attributes or {}) for p in found)
+    }
+    assert series == {("big-model", "LLMUnavailableError"), ("small-model", None)}
 
 
 async def test_metric_attributes_never_carry_request_or_response_content(

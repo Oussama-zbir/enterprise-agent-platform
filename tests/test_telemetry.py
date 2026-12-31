@@ -169,6 +169,35 @@ async def test_a_retried_model_call_is_one_span_per_attempt_under_the_run(
     assert 0 <= event["eap.llm.retry_delay_ms"] <= 500  # type: ignore[operator]
 
 
+async def test_a_fallback_shows_which_model_was_asked_and_why_it_switched(
+    spans: InMemorySpanExporter,
+) -> None:
+    client = LLMClient(
+        FakeLLMProvider([LLMUnavailableError("down")], model="big-model"),
+        fallback=FakeLLMProvider(["ok"], model="small-model"),
+        timeout_seconds=5,
+    )
+
+    with trace.get_tracer("test").start_as_current_span("invoke_agent"):
+        await client.complete(
+            CompletionRequest(messages=(Message(role=Role.USER, content="hi"),)),
+            operation="plan",
+        )
+
+    failed, answered = sorted(by_name(spans, "chat"), key=lambda s: s.start_time or 0)
+    assert attributes(failed)["gen_ai.request.model"] == "big-model"
+    assert attributes(failed)["eap.llm.fallback"] is False
+    assert failed.status.status_code is StatusCode.ERROR
+    assert attributes(answered)["gen_ai.request.model"] == "small-model"
+    assert attributes(answered)["eap.llm.fallback"] is True
+    assert answered.name == "chat small-model"
+    [event] = [e for e in only(spans, "invoke_agent").events if e.name == "eap.llm.fallback"]
+    assert dict(event.attributes or {}) == {
+        "error.type": "LLMUnavailableError",
+        "gen_ai.request.model": "small-model",
+    }
+
+
 # --- approvals ---------------------------------------------------------------
 
 

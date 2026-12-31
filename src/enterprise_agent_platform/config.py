@@ -68,6 +68,14 @@ class Settings(BaseSettings):
         default="claude-opus-5",
         description="Model ID. Bedrock IDs carry an 'anthropic.' prefix.",
     )
+    llm_fallback_model: str | None = Field(
+        default=None,
+        description=(
+            "Model on the same backend to call when EAP_LLM_MODEL still fails with a timeout, "
+            "rate limit or outage after its retries. Other failures are never re-routed. "
+            "Unset disables fallback."
+        ),
+    )
     llm_timeout_seconds: float = Field(
         default=30.0,
         gt=0,
@@ -176,6 +184,20 @@ class Settings(BaseSettings):
             raise ValueError(
                 "EAP_LLM_RETRY_MAX_DELAY_SECONDS must be at least EAP_LLM_RETRY_BASE_DELAY_SECONDS"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _fallback_model_is_a_second_real_model(self) -> Settings:
+        """A fallback only means something when there is a real model to fall back from."""
+        if self.llm_fallback_model is None:
+            return self
+        if self.llm_provider in {"fake", "demo"}:
+            raise ValueError(
+                f"EAP_LLM_FALLBACK_MODEL needs a real backend, not EAP_LLM_PROVIDER="
+                f"{self.llm_provider}"
+            )
+        if self.llm_fallback_model == self.llm_model:
+            raise ValueError("EAP_LLM_FALLBACK_MODEL must differ from EAP_LLM_MODEL")
         return self
 
     @model_validator(mode="after")

@@ -176,6 +176,10 @@ class DemoLLMProvider:
         self._scenarios = tuple(scenarios)
         self._model = model
 
+    @property
+    def model(self) -> str:
+        return self._model
+
     async def complete(self, request: CompletionRequest) -> Completion:
         goal = _goal(request.messages)
         scenario = next((s for s in self._scenarios if s.matches(goal)), None)

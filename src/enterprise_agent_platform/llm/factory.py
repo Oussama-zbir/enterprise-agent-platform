@@ -21,6 +21,7 @@ def build_llm_client(settings: Settings) -> LLMClient:
     return LLMClient(
         _build_provider(settings),
         timeout_seconds=settings.llm_timeout_seconds,
+        fallback=_build_fallback_provider(settings),
         retry=RetryPolicy(
             max_attempts=settings.llm_max_attempts,
             base_delay_seconds=settings.llm_retry_base_delay_seconds,
@@ -63,5 +64,21 @@ def _build_provider(settings: Settings) -> LLMProvider:
     return AnthropicProvider(
         build_anthropic_client(settings),
         model=settings.llm_model,
+        name=settings.llm_provider,
+    )
+
+
+def _build_fallback_provider(settings: Settings) -> LLMProvider | None:
+    """The fallback model on the primary's backend, with an SDK client of its own.
+
+    A separate client means a separate connection pool and an independent
+    lifecycle: closing one provider never closes the other's sockets.
+    Settings validation guarantees the backend is a real one.
+    """
+    if settings.llm_fallback_model is None:
+        return None
+    return AnthropicProvider(
+        build_anthropic_client(settings),
+        model=settings.llm_fallback_model,
         name=settings.llm_provider,
     )

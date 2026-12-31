@@ -247,6 +247,7 @@ async def test_each_attempt_gets_its_own_timeout() -> None:
         """First call outlives the deadline; the retry answers at once."""
 
         name = "slow-then-fast"
+        model = "fake-model"
 
         def __init__(self) -> None:
             self.calls = 0

@@ -91,6 +91,10 @@ class AnthropicProvider:
     def name(self) -> str:
         return self._name
 
+    @property
+    def model(self) -> str:
+        return self._model
+
     async def complete(self, request: CompletionRequest) -> Completion:
         try:
             message = await self._client.messages.create(

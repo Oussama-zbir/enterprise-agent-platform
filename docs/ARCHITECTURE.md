@@ -267,6 +267,21 @@ and the approval workflow cannot disagree about what is legal.
   worst case for one step is `attempts × timeout + (attempts − 1) × max delay`
   (106 s at the defaults), and a timed-out attempt may still be billed by the
   provider even though its tokens never reach the run's usage.
+- **A fallback model covers capacity failures only (`EAP_LLM_FALLBACK_MODEL`).**
+  When the primary is still timing out, rate limited or unavailable after its
+  retries, the same request goes to a second model on the same backend, with its
+  own SDK client and the same retry policy. Those failures describe one model's
+  capacity at that moment, and another model has its own quota and fleet. A 400,
+  a refusal or schema-invalid output is raised unchanged: another model would
+  fail the same way, or worse, succeed and hide a bug or a policy decision behind
+  a different model's answer. Switching is an `eap.llm.fallback` event on the run
+  and an `llm.call.falling_back` warning. Every attempt carries
+  `gen_ai.request.model`, so a failed call (which never learns a response model)
+  is still attributed to the model that failed, in spans and metrics. The price
+  is latency: the worst case for one step doubles. Messages carry no
+  model-specific state, so a run can continue across models mid-conversation.
+  The fallback model has to handle the same tools and output schemas, and that is
+  the deployment's responsibility to check.
 - **Schema dialects are adapted, not standardised.** The Messages API only
   enforces a JSON Schema when its objects are closed; Pydantic emits open ones.
   The adapter closes them on the way out, so the shared port stays free of one

@@ -21,6 +21,17 @@ latency chart can separate timeouts from answers) and, when it answered, its
 input and output tokens in ``gen_ai.client.token.usage``. Metric attributes are
 bounded by configuration — provider, model, calling step — never by request
 content, so the series count stays fixed however much traffic there is.
+
+A deployment may name a fallback provider — in practice the same backend with a
+different model. It is called only when the primary's failure is still
+*transient* after its retries ran out: a timeout, a rate limit or an outage is a
+property of that model's capacity right now, and a second model has capacity
+of its own. Anything else — a rejected request, a refusal, invalid output — is
+raised unchanged, because a different model would either fail the same way or
+quietly mask a bug that should page someone. The fallback gets the same retry
+policy, so the worst-case latency of a call is twice the primary's. Every
+attempt carries ``gen_ai.request.model`` and ``eap.llm.fallback``, so traces and
+metrics show which model was asked, not only which one answered.
 """
 
 from __future__ import annotations
@@ -60,6 +71,7 @@ class LLMClient:
         provider: LLMProvider,
         *,
         timeout_seconds: float,
+        fallback: LLMProvider | None = None,
         retry: RetryPolicy | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         jitter: Callable[[], float] = random.random,
@@ -68,6 +80,7 @@ class LLMClient:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         self._provider = provider
+        self._fallback = fallback
         self._timeout_seconds = timeout_seconds
         self._retry = retry if retry is not None else RetryPolicy()
         self._sleep = sleep
@@ -81,48 +94,81 @@ class LLMClient:
     def retry_policy(self) -> RetryPolicy:
         return self._retry
 
+    @property
+    def fallback_model(self) -> str | None:
+        return self._fallback.model if self._fallback is not None else None
+
     async def aclose(self) -> None:
-        """Release the provider's resources; the client is unusable afterwards."""
-        await self._provider.aclose()
+        """Release the providers' resources; the client is unusable afterwards."""
+        try:
+            await self._provider.aclose()
+        finally:
+            if self._fallback is not None:
+                await self._fallback.aclose()
 
     async def complete(self, request: CompletionRequest, *, operation: str) -> Completion:
         """Call the provider, retrying transient failures under the retry policy.
+
+        If the primary still fails transiently once its attempts are spent and a
+        fallback is configured, the same request goes to the fallback, under the
+        same policy.
 
         ``operation`` names the calling step (e.g. ``"plan"``) so logs can be
         aggregated per use case rather than per prompt.
 
         Raises:
             LLMTimeoutError: if the last attempt did not answer within the timeout.
-            LLMError: the last attempt's provider failure, unchanged.
+            LLMError: the last attempt's provider failure, unchanged. When the
+                fallback also failed, that is the fallback's error, chained to
+                the primary's.
         """
+        try:
+            return await self._with_retries(self._provider, request, operation)
+        except LLMError as exc:
+            if self._fallback is None or not exc.retryable:
+                raise
+            self._record_fallback(exc, operation, self._fallback)
+            # Raised inside this handler, a fallback failure keeps the primary's
+            # error as its __context__, so neither cause is lost.
+            return await self._with_retries(self._fallback, request, operation)
+
+    async def _with_retries(
+        self, provider: LLMProvider, request: CompletionRequest, operation: str
+    ) -> Completion:
         attempt = 1
         while True:
             try:
-                return await self._attempt(request, operation, attempt)
+                return await self._attempt(provider, request, operation, attempt)
             except LLMError as exc:
                 delay = self._retry.delay_before_retry(exc, attempt, self._jitter())
                 if delay is None:
                     raise
-                self._record_retry(exc, operation, attempt, delay)
+                self._record_retry(provider, exc, operation, attempt, delay)
             # The wait sits outside the attempt's span, so a span's duration is
             # the provider's latency and the backoff shows as the gap between.
             await self._sleep(delay)
             attempt += 1
 
     async def _attempt(
-        self, request: CompletionRequest, operation: str, attempt: int
+        self, provider: LLMProvider, request: CompletionRequest, operation: str, attempt: int
     ) -> Completion:
+        is_fallback = provider is self._fallback
         log_fields: dict[str, object] = {
-            "provider": self.provider_name,
+            "provider": provider.name,
+            "request_model": provider.model,
+            "fallback": is_fallback,
             "operation": operation,
             "message_count": len(request.messages),
             "prompt_chars": sum(len(m.content) for m in request.messages),
             "tool_count": len(request.tools),
             "attempt": attempt,
         }
+        # The request model separates the primary's series from the fallback's
+        # even for failed calls, which never learn a response model.
         metric_attributes: dict[str, str] = {
             "gen_ai.operation.name": "chat",
-            "gen_ai.provider.name": provider_attribute(self.provider_name),
+            "gen_ai.provider.name": provider_attribute(provider.name),
+            "gen_ai.request.model": provider.model,
             "eap.llm.operation": operation,
         }
         with tracer.start_as_current_span(
@@ -130,22 +176,25 @@ class LLMClient:
             kind=SpanKind.CLIENT,
             attributes={
                 "gen_ai.operation.name": "chat",
-                "gen_ai.provider.name": provider_attribute(self.provider_name),
+                "gen_ai.provider.name": provider_attribute(provider.name),
+                "gen_ai.request.model": provider.model,
                 "gen_ai.request.max_tokens": request.max_tokens,
                 "eap.llm.operation": operation,
                 "eap.llm.message_count": len(request.messages),
                 "eap.llm.tool_count": len(request.tools),
                 "eap.llm.attempt": attempt,
+                "eap.llm.fallback": is_fallback,
             },
             # Failures are recorded below as `error.type`; the default would
             # also attach the exception message, which can quote the request.
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
-            return await self._complete(request, span, log_fields, metric_attributes)
+            return await self._complete(provider, request, span, log_fields, metric_attributes)
 
     async def _complete(
         self,
+        provider: LLMProvider,
         request: CompletionRequest,
         span: Span,
         log_fields: dict[str, object],
@@ -154,10 +203,10 @@ class LLMClient:
         started = time.perf_counter()
         try:
             async with asyncio.timeout(self._timeout_seconds):
-                completion = await self._provider.complete(request)
+                completion = await provider.complete(request)
         except TimeoutError:
             error: Exception = LLMTimeoutError(
-                f"{self.provider_name} did not respond within {self._timeout_seconds}s"
+                f"{provider.name} did not respond within {self._timeout_seconds}s"
             )
             self._log_failure(error, started, log_fields, span, metric_attributes)
             raise error from None
@@ -273,7 +322,28 @@ class LLMClient:
             },
         )
 
-    def _record_retry(self, error: LLMError, operation: str, attempt: int, delay: float) -> None:
+    def _record_fallback(self, error: LLMError, operation: str, fallback: LLMProvider) -> None:
+        trace.get_current_span().add_event(
+            "eap.llm.fallback",
+            {
+                "error.type": type(error).__name__,
+                "gen_ai.request.model": fallback.model,
+            },
+        )
+        logger.warning(
+            "llm.call.falling_back",
+            extra={
+                "provider": self.provider_name,
+                "operation": operation,
+                "primary_model": self._provider.model,
+                "fallback_model": fallback.model,
+                "error_type": type(error).__name__,
+            },
+        )
+
+    def _record_retry(
+        self, provider: LLMProvider, error: LLMError, operation: str, attempt: int, delay: float
+    ) -> None:
         delay_ms = round(delay * 1000, 2)
         trace.get_current_span().add_event(
             "eap.llm.retry",
@@ -286,7 +356,8 @@ class LLMClient:
         logger.info(
             "llm.call.retrying",
             extra={
-                "provider": self.provider_name,
+                "provider": provider.name,
+                "request_model": provider.model,
                 "operation": operation,
                 "failed_attempt": attempt,
                 "max_attempts": self._retry.max_attempts,
