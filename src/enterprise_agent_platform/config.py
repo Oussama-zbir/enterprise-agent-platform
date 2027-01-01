@@ -123,6 +123,21 @@ class Settings(BaseSettings):
         description="Highest tool risk an agent may run unattended; above it, a human decides.",
     )
 
+    run_lease_seconds: float = Field(
+        default=300.0,
+        gt=0,
+        description=(
+            "How long a running task stays claimed without its process checking in. The runner "
+            "renews it before every model call; once it lapses the task is failed as orphaned. "
+            "Must outlast one step: the model call with all retries and fallback, plus tools."
+        ),
+    )
+    run_sweep_interval_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description="How often each replica looks for running tasks whose lease has lapsed.",
+    )
+
     demo_tools: bool = Field(
         default=False,
         description=(
@@ -183,6 +198,35 @@ class Settings(BaseSettings):
         if self.llm_retry_max_delay_seconds < self.llm_retry_base_delay_seconds:
             raise ValueError(
                 "EAP_LLM_RETRY_MAX_DELAY_SECONDS must be at least EAP_LLM_RETRY_BASE_DELAY_SECONDS"
+            )
+        return self
+
+    @property
+    def worst_case_model_call_seconds(self) -> float:
+        """The longest one model call can legitimately take under this configuration.
+
+        Every attempt running to its deadline, the longest backoff between each,
+        and the whole sequence again on the fallback model.
+        """
+        attempts = self.llm_max_attempts
+        one_model = (
+            attempts * self.llm_timeout_seconds + (attempts - 1) * self.llm_retry_max_delay_seconds
+        )
+        return one_model * (2 if self.llm_fallback_model else 1)
+
+    @model_validator(mode="after")
+    def _lease_outlasts_a_model_call(self) -> Settings:
+        """Refuse a lease a healthy run could lose while waiting on the model.
+
+        The lease is renewed between steps, so a step longer than the lease gets
+        a live run failed as orphaned. Tool time is not included — it is
+        unbounded in general — so this is a floor, not a guarantee.
+        """
+        if self.run_lease_seconds <= self.worst_case_model_call_seconds:
+            raise ValueError(
+                f"EAP_RUN_LEASE_SECONDS={self.run_lease_seconds:g} must exceed the longest a "
+                f"model call can take with retries and fallback "
+                f"({self.worst_case_model_call_seconds:g}s)"
             )
         return self
 

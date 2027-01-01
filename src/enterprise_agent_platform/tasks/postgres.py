@@ -26,6 +26,7 @@ this class accepts and returns is a typed domain object.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -68,16 +69,34 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS agent_tasks_status_created_at_idx
         ON agent_tasks (status, created_at DESC, id DESC)
     """,
+    # Added after the table shipped, so it is a separate idempotent statement
+    # that also upgrades an existing table. `IF NOT EXISTS` skips the constraint
+    # with the column, which is what makes re-running this safe.
+    """
+    ALTER TABLE agent_tasks
+        ADD COLUMN IF NOT EXISTS lease_expires_at timestamptz
+        CONSTRAINT agent_tasks_lease_only_when_running
+            CHECK (lease_expires_at IS NULL OR status = 'running')
+    """,
+    # The sweeper's query, over the handful of running rows rather than the
+    # whole history of finished tasks.
+    """
+    CREATE INDEX IF NOT EXISTS agent_tasks_running_lease_idx
+        ON agent_tasks (lease_expires_at, id)
+        WHERE status = 'running'
+    """,
 )
 
 _INSERT = """
     INSERT INTO agent_tasks
-        (id, goal, requested_by, status, version, created_at, updated_at, history, checkpoint)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        (id, goal, requested_by, status, version, created_at, updated_at, history, checkpoint,
+         lease_expires_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 """
 
 _SELECT_COLUMNS = """
-    id, goal, requested_by, status, version, created_at, updated_at, history, checkpoint
+    id, goal, requested_by, status, version, created_at, updated_at, history, checkpoint,
+    lease_expires_at
 """
 
 _SELECT_BY_ID = f"SELECT {_SELECT_COLUMNS} FROM agent_tasks WHERE id = $1"
@@ -87,8 +106,9 @@ _SELECT_BY_ID = f"SELECT {_SELECT_COLUMNS} FROM agent_tasks WHERE id = $1"
 # statement makes that structural rather than a convention to remember.
 _UPDATE_IF_VERSION_MATCHES = """
     UPDATE agent_tasks
-       SET status = $2, version = $3, updated_at = $4, history = $5, checkpoint = $6
-     WHERE id = $1 AND version = $7
+       SET status = $2, version = $3, updated_at = $4, history = $5, checkpoint = $6,
+           lease_expires_at = $7
+     WHERE id = $1 AND version = $8
     RETURNING version
 """
 
@@ -102,6 +122,13 @@ _SELECT_BY_STATUS = f"""
     SELECT {_SELECT_COLUMNS} FROM agent_tasks
      WHERE status = $1
      ORDER BY created_at DESC, id DESC
+     LIMIT $2
+"""
+
+_SELECT_EXPIRED_LEASES = f"""
+    SELECT {_SELECT_COLUMNS} FROM agent_tasks
+     WHERE status = 'running' AND lease_expires_at <= $1
+     ORDER BY lease_expires_at, id
      LIMIT $2
 """
 
@@ -184,6 +211,7 @@ class PostgresTaskRepository:
                     task.updated_at,
                     _dump(_history_of(task)),
                     _dump_optional(_checkpoint_of(task)),
+                    task.lease_expires_at,
                 )
             except asyncpg.UniqueViolationError:
                 # Same contract as the in-memory adapter: creating a task twice
@@ -215,6 +243,7 @@ class PostgresTaskRepository:
                 task.updated_at,
                 _dump(_history_of(task)),
                 _dump_optional(_checkpoint_of(task)),
+                task.lease_expires_at,
                 expected_version,
             )
             if updated is not None:
@@ -235,6 +264,11 @@ class PostgresTaskRepository:
                 if status is None
                 else await connection.fetch(_SELECT_BY_STATUS, status.value, limit)
             )
+        return [_to_task(row) for row in rows]
+
+    async def list_expired_leases(self, *, now: datetime, limit: int = 100) -> list[AgentTask]:
+        async with self._acquire() as connection:
+            rows: list[Any] = await connection.fetch(_SELECT_EXPIRED_LEASES, now, limit)
         return [_to_task(row) for row in rows]
 
 
@@ -294,6 +328,7 @@ def _to_task(row: Any) -> AgentTask:
             "updated_at": row["updated_at"],
             "history": json.loads(row["history"]),
             "checkpoint": None if checkpoint is None else json.loads(checkpoint),
+            "lease_expires_at": row["lease_expires_at"],
         }
     )
 

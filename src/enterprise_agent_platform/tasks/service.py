@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from uuid import UUID
 
 from enterprise_agent_platform.tasks.models import AgentTask, RunCheckpoint, TaskStatus
@@ -18,12 +19,14 @@ async def transition_task(
     *,
     reason: str | None = None,
     checkpoint: RunCheckpoint | None = None,
+    lease_expires_at: datetime | None = None,
     expected_version: int | None = None,
 ) -> AgentTask:
     """Load a task, apply a lifecycle transition, and persist it atomically.
 
     ``checkpoint`` is the paused run state to store with the new status; leaving
-    it unset clears whatever the task was holding.
+    it unset clears whatever the task was holding. ``lease_expires_at`` is the
+    run lease to take when moving into ``running``; every other move releases it.
 
     ``expected_version`` extends the repository's version check back to a read
     the caller made earlier. Resuming a paused run reads the checkpoint first
@@ -40,7 +43,9 @@ async def transition_task(
     current = await repository.get(task_id)
     if expected_version is not None and current.version != expected_version:
         raise ConcurrentUpdateError(task_id, expected_version, current.version)
-    updated = current.transition_to(target, reason=reason, checkpoint=checkpoint)
+    updated = current.transition_to(
+        target, reason=reason, checkpoint=checkpoint, lease_expires_at=lease_expires_at
+    )
     await repository.update(updated, expected_version=current.version)
 
     logger.info(

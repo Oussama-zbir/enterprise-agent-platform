@@ -70,6 +70,18 @@ def _check_checkpoint(status: TaskStatus, checkpoint: RunCheckpoint | None) -> N
         raise ValueError(f"a '{status}' task cannot carry a run checkpoint")
 
 
+def _check_lease(status: TaskStatus, lease_expires_at: datetime | None) -> None:
+    """Enforce that only a running task holds a run lease.
+
+    The lease says "a process is driving this run and will be back before this
+    instant". A task that is not running has nobody driving it, so a lease on it
+    would be a claim nothing is honouring — and the sweeper that fails expired
+    runs must never act on a paused or finished task.
+    """
+    if lease_expires_at is not None and status is not TaskStatus.RUNNING:
+        raise ValueError(f"a '{status}' task cannot hold a run lease")
+
+
 class StatusTransition(BaseModel):
     """Audit record of a single lifecycle change."""
 
@@ -136,6 +148,10 @@ class AgentTask(BaseModel):
     updated_at: datetime
     history: tuple[StatusTransition, ...] = ()
     checkpoint: RunCheckpoint | None = None
+    # When the process driving a running task must next renew its claim. Optional
+    # even while running, so a row written before leases existed still loads;
+    # such a task is simply invisible to lease expiry.
+    lease_expires_at: datetime | None = None
 
     @classmethod
     def create(cls, *, goal: str, requested_by: str, now: datetime | None = None) -> AgentTask:
@@ -146,6 +162,7 @@ class AgentTask(BaseModel):
     @model_validator(mode="after")
     def _checkpoint_belongs_to_a_paused_task(self) -> AgentTask:
         _check_checkpoint(self.status, self.checkpoint)
+        _check_lease(self.status, self.lease_expires_at)
         return self
 
     @property
@@ -161,6 +178,7 @@ class AgentTask(BaseModel):
         *,
         reason: str | None = None,
         checkpoint: RunCheckpoint | None = None,
+        lease_expires_at: datetime | None = None,
         now: datetime | None = None,
     ) -> AgentTask:
         """Return a copy of this task in ``target`` status.
@@ -172,16 +190,21 @@ class AgentTask(BaseModel):
         keeps a resumed, cancelled, or finished task from carrying a stale
         conversation that a later approval could replay.
 
+        ``lease_expires_at`` works the same way for the run lease: only a move
+        into ``running`` can take one, and every other transition releases it.
+
         Raises:
             InvalidTransitionError: if the lifecycle does not allow the change.
             ValueError: if a checkpoint is attached to a status that cannot hold
-                one (anything but ``awaiting_approval``).
+                one (anything but ``awaiting_approval``), or a lease to a status
+                other than ``running``.
         """
         if not self.can_transition_to(target):
             raise InvalidTransitionError(self.status, target)
-        # `model_copy` skips validation by design, so the invariant the model
-        # validator guards on construction is checked here too.
+        # `model_copy` skips validation by design, so the invariants the model
+        # validator guards on construction are checked here too.
         _check_checkpoint(target, checkpoint)
+        _check_lease(target, lease_expires_at)
 
         timestamp = now or _utcnow()
         record = StatusTransition(
@@ -194,5 +217,36 @@ class AgentTask(BaseModel):
                 "updated_at": timestamp,
                 "history": (*self.history, record),
                 "checkpoint": checkpoint,
+                "lease_expires_at": lease_expires_at,
             }
+        )
+
+    def renew_lease(self, until: datetime, *, now: datetime | None = None) -> AgentTask:
+        """Return a copy of this running task with its lease extended to ``until``.
+
+        A renewal is a write like any other, so it bumps ``version``: persisting
+        it through the repository's version check is what makes "the owner
+        renewed" and "the sweeper declared it dead" mutually exclusive. It adds
+        no history entry — the audit trail records lifecycle decisions, and a
+        heartbeat is not one.
+
+        Raises:
+            ValueError: if the task is not running.
+        """
+        if self.status is not TaskStatus.RUNNING:
+            raise ValueError(f"cannot renew the run lease of a '{self.status}' task")
+        return self.model_copy(
+            update={
+                "version": self.version + 1,
+                "updated_at": now or _utcnow(),
+                "lease_expires_at": until,
+            }
+        )
+
+    def lease_expired(self, now: datetime) -> bool:
+        """Whether this task is running on a lease its owner failed to renew."""
+        return (
+            self.status is TaskStatus.RUNNING
+            and self.lease_expires_at is not None
+            and self.lease_expires_at <= now
         )

@@ -239,11 +239,13 @@ EAP_TEST_DATABASE_URL=postgresql://eap:eap@localhost:5432/eap \
 Stated plainly, because a system's known edges are part of its design.
 
 - **Runs are synchronous and in-process.** The caller waits, and a restart
-  mid-run leaves a `running` task with nothing driving it — the task and its
-  checkpoint survive, the in-flight execution does not. Moving execution behind a
-  queue with a lease and a sweeper is the clearest next step, and it is a change
-  to the entrypoint rather than to the domain, because progress is already
-  recorded on the task instead of in the response.
+  mid-run loses the in-flight execution. The task does not stay `running`: its
+  lease lapses and a sweeper fails it, with a reason saying in-flight tool calls
+  may have taken effect — but nothing picks the work back up, and the client
+  whose request died sees a dropped connection. Moving execution behind a queue
+  that a worker claims with the same lease is the clearest next step, and it is
+  a change to the entrypoint rather than to the domain, because progress is
+  already recorded on the task instead of in the response.
 - **Authentication is static bearer tokens issued by configuration.** No user
   store, no rotation or revocation beyond editing `EAP_API_CLIENTS` and
   restarting, no per-task ownership (any subject with `tasks:read` can read any

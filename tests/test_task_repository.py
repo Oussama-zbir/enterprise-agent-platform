@@ -295,3 +295,119 @@ async def test_database_refuses_a_checkpoint_on_a_task_that_is_not_paused() -> N
             )
     finally:
         await connection.close()
+
+
+async def test_a_run_lease_survives_a_round_trip_and_is_released_on_finish(
+    repository: TaskRepository,
+) -> None:
+    task = make_task()
+    await repository.add(task)
+    running = task.transition_to(TaskStatus.RUNNING, lease_expires_at=T0 + timedelta(minutes=5))
+    await repository.update(running, expected_version=task.version)
+    renewed = running.renew_lease(T0 + timedelta(minutes=9), now=T0 + timedelta(minutes=4))
+    await repository.update(renewed, expected_version=running.version)
+
+    assert await repository.get(task.id) == renewed
+
+    completed = renewed.transition_to(TaskStatus.COMPLETED)
+    await repository.update(completed, expected_version=renewed.version)
+
+    assert (await repository.get(task.id)).lease_expires_at is None
+
+
+async def test_expired_leases_lists_only_lapsed_running_tasks_oldest_expiry_first(
+    repository: TaskRepository,
+) -> None:
+    """The sweeper's candidate query: nothing live, paused, finished or lease-less."""
+    now = T0 + timedelta(hours=1)
+    lapsed_early, lapsed_late, lapsed_exactly, live, no_lease, pending = (
+        make_task(f"g{i}", minutes=i) for i in range(6)
+    )
+    leases = {
+        lapsed_early: now - timedelta(minutes=10),
+        lapsed_late: now - timedelta(minutes=1),
+        lapsed_exactly: now,
+        live: now + timedelta(seconds=1),
+    }
+    for task in (lapsed_early, lapsed_late, lapsed_exactly, live, no_lease, pending):
+        await repository.add(task)
+    for task, lease in leases.items():
+        await repository.update(
+            task.transition_to(TaskStatus.RUNNING, lease_expires_at=lease), expected_version=1
+        )
+    await repository.update(no_lease.transition_to(TaskStatus.RUNNING), expected_version=1)
+
+    expired = await repository.list_expired_leases(now=now)
+
+    assert [t.id for t in expired] == [lapsed_early.id, lapsed_late.id, lapsed_exactly.id]
+    limited = await repository.list_expired_leases(now=now, limit=1)
+    assert [t.id for t in limited] == [lapsed_early.id]
+
+
+async def test_database_refuses_a_lease_on_a_task_that_is_not_running() -> None:
+    """Like the checkpoint rule, the lease rule holds for writers that bypass the model."""
+    if not POSTGRES_DSN:
+        pytest.skip("set EAP_TEST_DATABASE_URL to run the PostgreSQL contract tests")
+    asyncpg = pytest.importorskip("asyncpg")
+    from enterprise_agent_platform.tasks.postgres import apply_schema
+
+    connection = await asyncpg.connect(POSTGRES_DSN)
+    try:
+        await apply_schema(connection)
+        # Applying the schema twice must be a no-op, including the added column.
+        await apply_schema(connection)
+        with pytest.raises(asyncpg.CheckViolationError):
+            await connection.execute(
+                """
+                INSERT INTO agent_tasks (id, goal, requested_by, status, version,
+                                         created_at, updated_at, history, lease_expires_at)
+                VALUES ($1, 'g', 'u', 'awaiting_approval', 3, $2, $2, '[]'::jsonb, $2)
+                """,
+                uuid4(),
+                T0,
+            )
+    finally:
+        await connection.close()
+
+
+async def test_schema_upgrades_a_table_created_before_run_leases() -> None:
+    """An existing deployment's table gains the column when the schema is reapplied."""
+    if not POSTGRES_DSN:
+        pytest.skip("set EAP_TEST_DATABASE_URL to run the PostgreSQL contract tests")
+    asyncpg = pytest.importorskip("asyncpg")
+    from enterprise_agent_platform.tasks.postgres import (
+        SCHEMA_STATEMENTS,
+        PostgresTaskRepository,
+        apply_schema,
+    )
+
+    connection = await asyncpg.connect(POSTGRES_DSN)
+    try:
+        await connection.execute("DROP TABLE IF EXISTS agent_tasks")
+        # The original statements, as shipped before the lease column existed.
+        for statement in SCHEMA_STATEMENTS[:3]:
+            await connection.execute(statement)
+        task = make_task()
+        await connection.execute(
+            """
+            INSERT INTO agent_tasks (id, goal, requested_by, status, version,
+                                     created_at, updated_at, history)
+            VALUES ($1, 'goal', 'u', 'running', 2, $2, $2, '[]'::jsonb)
+            """,
+            task.id,
+            T0,
+        )
+
+        await apply_schema(connection)
+    finally:
+        await connection.close()
+
+    repository = PostgresTaskRepository(POSTGRES_DSN)
+    await repository.connect()
+    try:
+        stored = await repository.get(task.id)
+    finally:
+        await repository.aclose()
+    # A run from before leases loads, and is invisible to lease expiry.
+    assert stored.status is TaskStatus.RUNNING
+    assert stored.lease_expires_at is None

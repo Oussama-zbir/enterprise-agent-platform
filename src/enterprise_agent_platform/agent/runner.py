@@ -21,6 +21,12 @@ doing the same work twice.
 cancelled mid-run stops before the next model call, and a run whose outcome
 arrives after a cancellation is discarded rather than overwriting it.
 
+*A run that loses its process does not stay running.* Entering ``running``
+takes a lease, and the same between-steps read renews it. If the process dies,
+nobody renews it, and ``tasks.recovery`` fails the task once it lapses. So the
+lease must outlast one step — a model call with its retries and fallback, plus
+that turn's tools — which configuration checks for the model half.
+
 *Failures are outcomes, not exceptions.* A model error, a refusal, a truncated
 answer — each ends with the task in ``failed`` and a reason recorded in its
 history. The caller gets a result describing what happened; only genuine
@@ -45,9 +51,10 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -82,6 +89,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_STEPS = 8
 DEFAULT_MAX_TOKENS = 1024
+DEFAULT_LEASE_SECONDS = 300.0
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an operations agent inside an enterprise platform. You are given one "
@@ -204,9 +212,13 @@ class AgentRunner:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         auto_approve_up_to: RiskLevel = RiskLevel.READ,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be at least 1")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
         self._llm = llm_client
         self._tools = tool_registry
         self._repository = repository
@@ -214,6 +226,8 @@ class AgentRunner:
         self._max_tokens = max_tokens
         self._auto_approve_up_to = auto_approve_up_to
         self._system_prompt = system_prompt
+        self._lease = timedelta(seconds=lease_seconds)
+        self._clock = clock
 
     async def run(self, task_id: UUID, *, request_id: str | None = None) -> AgentRunResult:
         """Run one pending task to a terminal state, or to an approval pause.
@@ -233,7 +247,11 @@ class AgentRunner:
             self._span(f"invoke_agent {AGENT_NAME}", task_id, trigger="start"),
         ):
             task = await transition_task(
-                self._repository, task_id, TaskStatus.RUNNING, reason="agent run started"
+                self._repository,
+                task_id,
+                TaskStatus.RUNNING,
+                reason="agent run started",
+                lease_expires_at=self._lease_deadline(),
             )
             # The goal is the only task field put in front of the model.
             # `requested_by` is now authenticated, but identity in a prompt is
@@ -287,6 +305,7 @@ class AgentRunner:
                 task_id,
                 TaskStatus.RUNNING,
                 reason=f"{reason}: {note}" if note else reason,
+                lease_expires_at=self._lease_deadline(),
                 expected_version=paused.version,
             )
             logger.info(
@@ -422,7 +441,7 @@ class AgentRunner:
         specs = self._tools.specs()
 
         while state.steps < self._max_steps:
-            if state.steps and not await self._still_running(task_id):
+            if state.steps and not await self._renew_lease(task_id):
                 return await self._discard(task_id, state, event="agent.run.abandoned")
             state.steps += 1
 
@@ -517,10 +536,32 @@ class AgentRunner:
             output=completion.text,
         )
 
-    async def _still_running(self, task_id: UUID) -> bool:
-        """Whether the task is still ours to drive, e.g. not cancelled meanwhile."""
+    def _lease_deadline(self) -> datetime:
+        return self._clock() + self._lease
+
+    async def _renew_lease(self, task_id: UUID) -> bool:
+        """Extend this run's lease, or report that the task is no longer ours.
+
+        False means someone else moved the task — a cancellation, or the sweeper
+        failing a run whose lease had already lapsed — and their decision stands.
+        The renewal is a versioned write, so losing a race to either of them
+        surfaces here as a conflict rather than as an overwrite.
+        """
         task = await self._repository.get(task_id)
-        return task.status is TaskStatus.RUNNING
+        if task.status is not TaskStatus.RUNNING:
+            return False
+        now = self._clock()
+        try:
+            await self._repository.update(
+                task.renew_lease(now + self._lease, now=now), expected_version=task.version
+            )
+        except ConcurrentUpdateError:
+            # Only a cancellation or the sweeper writes a running task besides its
+            # owner, and both move it out of `running`. If it is somehow still
+            # running, carry on on the old lease: at worst the sweeper fails it
+            # later and `_finish` discards this run's outcome, which is safe.
+            return (await self._repository.get(task_id)).status is TaskStatus.RUNNING
+        return True
 
     def _needs_approval(self, call: ToolCall) -> bool:
         tool = self._tools.get(call.name)

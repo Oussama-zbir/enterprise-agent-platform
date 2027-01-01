@@ -332,6 +332,26 @@ and the approval workflow cannot disagree about what is legal.
   cancellation lands while a step is in flight, the run's final transition is
   rejected by the lifecycle and its outcome is discarded rather than overwriting
   the human's decision.
+- **A run that loses its process is failed, not left `running` or re-run.**
+  Entering `running` takes a lease (`EAP_RUN_LEASE_SECONDS`, 300 s), and the
+  between-steps read that notices cancellation also renews it. Every replica
+  runs a sweeper (`EAP_RUN_SWEEP_INTERVAL_SECONDS`, and once at startup before
+  serving) that moves running tasks with a lapsed lease to `failed`. Re-running
+  would be the friendlier choice and the wrong one: a run that died mid-turn may
+  have executed tools, and nothing records which side effects landed, so the
+  failure reason says exactly that and puts a human back in the loop. The expiry
+  check is a read, but the write goes through the version check, and a renewal
+  bumps the version — so an owner that renews late beats the sweeper, and two
+  sweepers produce one failure. A renewal adds no history entry; the audit trail
+  records decisions, not heartbeats. The price is a write per step (and a
+  cancel that lands between a renewal's read and write gets a retryable 409),
+  plus a lease
+  that must outlast one step: configuration refuses a lease shorter than the
+  worst-case model call with retries and fallback, though tool time is on the
+  deployment to budget. Paused tasks hold no lease, so a task waiting days for
+  an approver is never mistaken for an orphan. Expiry compares one replica's
+  wall clock against another's, which is fine for NTP-synced hosts and a lease
+  measured in minutes.
 - **An approval pause stops the whole turn, not the risky call.** When any tool
   in a turn exceeds `EAP_AGENT_AUTO_APPROVE_UP_TO`, nothing from that turn runs
   and the task moves to `awaiting_approval`. Executing the rest would mean

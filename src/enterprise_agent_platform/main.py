@@ -28,6 +28,7 @@ from enterprise_agent_platform.logging import configure_logging
 from enterprise_agent_platform.mcp.factory import MCPConnections, connect_mcp_servers
 from enterprise_agent_platform.request_context import RequestContextMiddleware
 from enterprise_agent_platform.tasks.factory import build_task_repository
+from enterprise_agent_platform.tasks.recovery import LeaseSweeper
 from enterprise_agent_platform.tasks.repository import ManagedRepository, TaskRepository
 from enterprise_agent_platform.tasks.router import router as tasks_router
 from enterprise_agent_platform.telemetry import configure_metrics, configure_tracing
@@ -84,9 +85,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             "metrics": meter_provider is not None,
         },
     )
+    # A restart is when orphaned runs appear, so the first sweep is awaited here:
+    # runs the previous process abandoned are failed before this one serves a
+    # request. The loop is started last, so a failed startup has nothing to leak,
+    # and stopped before the store closes.
+    sweeper = LeaseSweeper(repository, interval_seconds=settings.run_sweep_interval_seconds)
+    await sweeper.sweep_once()
+    sweeper.start()
     try:
         yield
     finally:
+        await sweeper.stop()
         # Releases the model backend's HTTP connection pool.
         await app.state.llm_client.aclose()
         await app.state.mcp_connections.aclose()
@@ -164,6 +173,7 @@ def create_app(
         max_steps=settings.agent_max_steps,
         max_tokens=settings.agent_max_tokens,
         auto_approve_up_to=settings.agent_auto_approve_up_to,
+        lease_seconds=settings.run_lease_seconds,
     )
     app.add_middleware(RequestContextMiddleware)
     app.include_router(tasks_router)

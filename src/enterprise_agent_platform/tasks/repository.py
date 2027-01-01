@@ -11,6 +11,7 @@ tests; a database-backed adapter can replace it without changing callers.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -46,6 +47,15 @@ class TaskRepository(Protocol):
     async def list_tasks(
         self, *, status: TaskStatus | None = None, limit: int = 50
     ) -> list[AgentTask]: ...
+
+    async def list_expired_leases(self, *, now: datetime, limit: int = 100) -> list[AgentTask]:
+        """Running tasks whose lease ended at or before ``now``, oldest expiry first.
+
+        A candidate list, not a claim: the owner may renew between this read and
+        the caller's write, which is why acting on a result must go through the
+        version check.
+        """
+        ...
 
 
 @runtime_checkable
@@ -102,3 +112,9 @@ class InMemoryTaskRepository:
         # it, two tasks created in the same instant could swap places between
         # calls — which is exactly what makes keyset pagination unsound.
         return sorted(matching, key=lambda t: (t.created_at, t.id), reverse=True)[:limit]
+
+    async def list_expired_leases(self, *, now: datetime, limit: int = 100) -> list[AgentTask]:
+        expired = (t for t in self._tasks.values() if t.lease_expired(now))
+        # `lease_expired` guarantees the lease is set; the fallback only satisfies
+        # the type checker.
+        return sorted(expired, key=lambda t: (t.lease_expires_at or now, t.id))[:limit]
